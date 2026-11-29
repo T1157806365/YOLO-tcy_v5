@@ -50,7 +50,9 @@ def sample_roi_pair(rgb_high: torch.Tensor, tir_full: torch.Tensor,
                     trans: torch.Tensor, high_metas: list[Mapping],
                     sem_metas: list[Mapping], sem_hw: tuple[int, int],
                     size: int = 640, geometry_grad_scale: float = 0.1,
-                    center_grad_scale: float = 0.1, tir_size: int | None = None):
+                    center_grad_scale: float = 0.1, tir_size: int | None = None,
+                    tir_reconstruct=None, tir_source=None,
+                    gagtsr_reconstruct=None, gagtsr_source=None):  # CDGR_GAGTSR_V1  # CDGR_GSAR_V1
     """Vectorized differentiable sampling with grid_sample(align_corners=True).
 
     RGB high B,3,H,W and TIR B,3,h,w are normalized to [0,1].
@@ -107,6 +109,15 @@ def sample_roi_pair(rgb_high: torch.Tensor, tir_full: torch.Tensor,
     valid = ((q >= 0) & (q <= 1)).all(-1).float().mean(dim=(1,2)).detach()
     tir_roi = F.grid_sample(tir_full.float(), 2.0*q-1.0,
                             mode='bilinear', align_corners=True, padding_mode='border')
+    # CDGR_GSAR_V1: old configurations retain exactly the same sampling.
+    if tir_reconstruct is not None:
+        if tir_source is None:
+            raise ValueError('GSAR requires original, non-repeated TIR source')
+        tir_roi = tir_reconstruct(tir_source, q, tir_roi)
+    if gagtsr_reconstruct is not None:  # CDGR_GAGTSR_V1
+        if gagtsr_source is None or rgb_roi.shape[-2:] != tir_roi.shape[-2:]:
+            raise ValueError("GA-GTSR requires original source and equal ROI output grids")
+        tir_roi = gagtsr_reconstruct(gagtsr_source, rgb_roi, q, tir_roi)
     return rgb_roi.to(dtype=rgb_high.dtype), tir_roi.to(dtype=tir_full.dtype), ROIGeometry(
         xy0=xy0, sem_xy=center_norm, tir_valid=valid, size=size)
 

@@ -4,9 +4,9 @@ traincc: |
   mkdir -p logs pid
   nohup python -u train_gmls_roi_hybrid.py \
     --cfg configs/experiments/cdgr_geobox/uavcb_center_decoupled_geometry_refinement_geobox_100e_A.yaml \
-    > logs/UAVCB_CDGR_GeoBox_100e_A.log 2>&1 &
-  echo $! > pid/UAVCB_CDGR_GeoBox_100e_A.pid
-  tail -f logs/UAVCB_CDGR_GeoBox_100e_A.log
+    > logs/UAVCB_CDGR_GeoBox_100e_A_b8.log 2>&1 &
+  echo $! > pid/UAVCB_CDGR_GeoBox_100e_A_b8.pid
+  tail -f logs/UAVCB_CDGR_GeoBox_100e_A_b8.log
 
   conda activate tcy
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
@@ -123,8 +123,8 @@ data:
   tir_imgsz: 640
   pair_mode: relative
 train:
-  device: 4,6
-  batch: 16
+  device: 0,2
+  batch: 8
   batch_mode: global
   accumulate: 2
   val_batch: 4
@@ -220,4 +220,4 @@ eval:
   max_det: 300
 output:
   project: runs/cdgr_geobox
-  name: yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_A
+  name: yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_A_b8

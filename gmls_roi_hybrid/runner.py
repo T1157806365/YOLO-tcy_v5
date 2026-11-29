@@ -311,7 +311,14 @@ def run_train(args):
                               'use --resume or change output.name; no overwrite')
     model=DDP(net,device_ids=[device.index],output_device=device.index,
               find_unused_parameters=True) if world>1 else net
-    opt=build_optimizer(net,cfg)
+    # CDGR_GAGTSR_V2_OPT_IN
+    sr_v2=getattr(net,'architecture',None)=='cdgr_geobox_gagtsr_v2'
+    if sr_v2:
+        from cdgr_gagtsr_v2.optim import build_joint_optimizer
+        opt=build_joint_optimizer(net,cfg)
+        if rank==0:print('[GA-GTSR V2 OPT] SGD main + AdamW SR; one synchronized AMP step; lr groups='+str([g['lr'] for g in opt.param_groups]),flush=True)
+    else:
+        opt=build_optimizer(net,cfg)
     epochs=int(tc.get('epochs',100))
     sched=build_scheduler(opt,epochs,lrf=float(tc.get('lrf',.01)))
     amp=bool(tc.get('amp',True)) and device.type=='cuda'
@@ -435,7 +442,12 @@ def run_train(args):
                         opt.zero_grad(set_to_none=True)
                     else:
                         amp_overflow_streak=0
-                        if clip>0: torch.nn.utils.clip_grad_norm_(net.parameters(),max_norm=clip)
+                        if sr_v2:
+                            if clip>0:torch.nn.utils.clip_grad_norm_([p for g in opt.main.param_groups for p in g['params']],max_norm=clip)
+                            sr_clip=float(cfg['model']['tir_roi_gagtsr'].get('sr_grad_clip',1.))
+                            if sr_clip>0:torch.nn.utils.clip_grad_norm_(net.sr.parameters(),max_norm=sr_clip)
+                        else:
+                            if clip>0: torch.nn.utils.clip_grad_norm_(net.parameters(),max_norm=clip)
                         scaler.step(opt);scaler.update()
                         opt.zero_grad(set_to_none=True)
                 if skipped_windows>max_skipped:
@@ -488,6 +500,11 @@ def run_train(args):
             print('[TRAIN LOCAL] '+fmt('local_det','local_box','local_cls','local_dfl'),flush=True)
             print(('[TRAIN GLOBAL AUX (SHARED WEIGHTS, DSBN)] ' if cfg.get('model',{}).get('shared_dsbn',{}).get('head',False) else '[TRAIN GLOBAL AUX (SEPARATE HEAD)] ')+fmt('global_aux_det','global_aux_weighted','global_aux_box','global_aux_cls','global_aux_dfl'),flush=True)
             print('[TRAIN ALIGN] '+fmt('align_weighted','align_anchor','align_coarse','align_scale','align_targetness'),flush=True)
+            # CDGR_GCDS_V1_OPT_IN
+            if float(cfg.get('loss',{}).get('alignment',{}).get('lambda_corr_distribution',0.0)) > 0:
+                print('[GCDS] '+fmt('gcds_raw','gcds_weighted','gcds_ramp','gcds_pairs',
+                    'gcds_unique_pairs','gcds_out_of_range','gcds_in_range_fraction','gcds_peak_error_px',
+                    'gcds_basin_hit','gcds_target_mass_r2','gcds_entropy'),flush=True)
             print('[GMLS-v2]     '+fmt('align_v2_quality','align_v2_route','align_gmls_gt_quality','align_dmls_gt_quality'),flush=True)
             print('[GEO CENTER]  '+fmt('align_final_center','align_final_center_px','align_final_center_pairs','align_final_center_ramp'),flush=True)
             if bool(cfg.get('model',{}).get('geo_box',{}).get('enabled',False)):
@@ -526,6 +543,20 @@ def run_train(args):
             if cfg.get('model',{}).get('geometry_refinement',{}).get('enabled',False):
                 print('[CDGR GEOMETRY] '+fmt('cdgr_center_shift_px',
                     'cdgr_scale_log_residual','cdgr_scale_saturation_rate'),flush=True)
+            # CDGR_GSAR_V1
+            if cfg.get('model',{}).get('tir_roi_gsar',{}).get('enabled',False):
+                print('[GSAR ROI] '+fmt('gsar_roi_width','gsar_roi_height','gsar_zoom_x',
+                    'gsar_zoom_y','gsar_gain','gsar_active_frac','gsar_valid_frac'),flush=True)
+                print('[GSAR RECON] '+fmt('gsar_delta_abs','gsar_rec_raw','gsar_rec_weighted',
+                    'gsar_syn_l1','gsar_syn_base_l1','gsar_syn_edge','gsar_rec_ramp'),flush=True)
+            # CDGR_GAGTSR_V1
+            if sr_v2:
+                print('[GA-GTSR V2 ROI] '+fmt('sr_delta_abs','sr_t_delta_abs','sr_rt_delta_abs','sr_guide_effect_abs','sr_zoom_x','sr_zoom_y','sr_active_fraction'),flush=True)
+                print('[GA-GTSR V2 SYN] '+fmt('sr_rec_raw','sr_rec_weighted','sr_pairs','sr_l1_pred','sr_l1_bilinear','sr_no_guide_l1','sr_fg_gain','sr_psnr_gain','sr_guide_l1_gain','sr_guide_fg_gain','sr_gain_loss','sr_consistency','sr_syn_t_delta','sr_syn_rt_delta','sr_syn_valid_rgb'),flush=True)
+                print('[GA-GTSR V2 LR] main='+str(opt.param_groups[0]['lr'])+' sr='+str(opt.param_groups[-1]['lr']),flush=True)
+            elif cfg.get('model',{}).get('tir_roi_gagtsr',{}).get('enabled',False):
+                print('[GA-GTSR ROI] '+fmt('sr_delta_abs','sr_zoom_x','sr_zoom_y','sr_roi_guide','sr_alpha'),flush=True)
+                print('[GA-GTSR SYN] '+fmt('sr_rec_raw','sr_rec_weighted','sr_pairs','sr_l1_pred','sr_l1_bilinear','sr_fg_gain','sr_psnr_gain','sr_edge_loss','sr_consistency','sr_syn_delta_abs','sr_rgb_guide_fg','sr_rgb_guide_bg'),flush=True)
             # CDGR_GARF_LOCAL_FUSION_LOG_V1
             if cfg.get('model',{}).get('garf_local_fusion',{}).get('enabled',False):
                 for _s in (3,4,5):

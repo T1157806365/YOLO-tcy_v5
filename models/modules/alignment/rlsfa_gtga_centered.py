@@ -1723,3 +1723,28 @@ __all__ = [
     "GMLSPathQualityHead",
     "correct_gmls_with_dmls",
 ]
+
+
+# CDGR_LOWMEM_V1_OPT_IN
+# Default legacy: old configs, weights and imports remain compatible.
+from . import cdgr_lowmem as _cdgr_lm
+_cdgr_legacy_corr = correlation_translation
+_cdgr_legacy_candidates = _candidate_translation_scores
+
+def correlation_translation(reference, source, weight_map, radius, temperature,
+                            reference_valid_mask=None, source_valid_mask=None):
+    mode = _cdgr_lm.backend()
+    # Original fine (+/-2) search is small. Keep it unchanged.
+    if mode == 'legacy' or int(radius) <= 2:
+        return _cdgr_legacy_corr(reference, source, weight_map, radius, temperature,
+                                 reference_valid_mask, source_valid_mask)
+    return _cdgr_lm.correlation_translation(reference, source, weight_map, radius,
+        temperature, reference_valid_mask, source_valid_mask,
+        resize_mask=resize_mask, mode=mode)
+
+def _candidate_translation_scores(*args, **kwargs):
+    if _cdgr_lm.backend() == 'legacy':
+        return _cdgr_legacy_candidates(*args, **kwargs)
+    # Candidate scorer is pure tensor computation: recompute its activations
+    # in backward rather than retain all full feature warps. No detach.
+    return _cdgr_lm.maybe_checkpoint(_cdgr_legacy_candidates, *args, **kwargs)

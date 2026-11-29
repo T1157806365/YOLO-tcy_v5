@@ -172,6 +172,10 @@ class GMLSV2OneHeadHybrid(GMLSV2ROISingleHead):
             center_grad_scale=self.center_grad_scale if train_rois else 0.,
             geometry_grad_scale=self.geometry_grad_scale if train_rois else 0.,
             tir_size=getattr(self,'local_tir_roi_size',None),  # CDGR_SMF_LOCAL_TIR_SIZE_V1
+            gagtsr_reconstruct=getattr(self,'_gagtsr_reconstruct',None),  # CDGR_GAGTSR_V1
+            gagtsr_source=batch['tir_img'],
+            tir_reconstruct=getattr(self,'_reconstruct_tir_roi',None),  # CDGR_GSAR_V1
+            tir_source=batch['tir_img'],
         )
         return {'rgb_roi':crops_rgb,'tir_roi':crops_tir,'roi':geometry,
                 'guide_logits':logits,'guide_map':guide_map,'center_pred':primary,

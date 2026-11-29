@@ -122,6 +122,27 @@ class GMLSV2GeoBoxDualHead(GMLSV2DualHeadHybrid):
             parts = dict(parts)
             epoch = float(getattr(self, 'epoch', 0))
             ramp = min(1.0, (epoch + 1.0) / self.geo_warmup) if self.geo_warmup else 1.0
+            # CDGR_GCDS_V1_OPT_IN
+            gcds_cfg = self.cfg.get('loss', {}).get('alignment', {})
+            gcds_weight = float(gcds_cfg.get('lambda_corr_distribution', 0.0))
+            if gcds_weight > 0.0:
+                from .gcds import correlation_distribution_loss
+                unit = self.global_encoder.alignment.unit
+                if not self.cfg['model'].get('geometry_refinement', {}).get('enabled', False) or unit.coarse_gmls_enabled or not unit.coarse_local_soft_enabled or unit.gmls_v2_correction_enabled:
+                    raise RuntimeError('GCDS V1 expects CDGR + DMLS only')
+                raw, gcds_stats = correlation_distribution_loss(
+                    batch, info, radius=unit.coarse_radius,
+                    local_radius=unit.coarse_local_radius,
+                    temperature=float(gcds_cfg.get('corr_distribution_temperature', unit.coarse_temperature)),
+                    sigma=float(gcds_cfg.get('corr_target_sigma', 1.5)))
+                gcds_warm = max(0, int(gcds_cfg.get('corr_loss_warmup_epochs', 5)))
+                gcds_ramp = min(1., (epoch + 1.) / gcds_warm) if gcds_warm else 1.
+                gcds_add = raw * gcds_weight * float(self.global_encoder.lambda_alignment) * int(batch['rgb_img'].shape[0]) * gcds_ramp
+                original_loss = original_loss + gcds_add
+                parts.update(gcds_stats)
+                parts.update(gcds_raw=raw.detach(), gcds_weighted=gcds_add.detach(), gcds_ramp=float(gcds_ramp), total=original_loss.detach())
+                if 'align_weighted' in parts:
+                    parts['align_weighted'] = parts['align_weighted'] + gcds_add.detach()
             if self.geo_size_weight == 0 and self.geo_giou_weight == 0:
                 # Exact 09 control: no extra geometry graph and no loss changes.
                 z = original_loss.detach().new_zeros(())
@@ -154,6 +175,19 @@ class GMLSV2GeoBoxDualHead(GMLSV2DualHeadHybrid):
 
 def build_model(cfg, *, verbose=True):
     """Unified 01 / 10 / 11 factory; old checkpoints stay unchanged."""
+    # CDGR_GSAR_V1
+    if cfg.get('model',{}).get('tir_roi_gsar',{}).get('enabled',False):
+        from cdgr_gsar.model import CDGRGSAR
+        return CDGRGSAR(cfg,verbose=verbose)
+    # CDGR_GAGTSR_V1
+    # CDGR_GAGTSR_V2_OPT_IN
+    sr_cfg=cfg.get('model',{}).get('tir_roi_gagtsr',{})
+    if sr_cfg.get('enabled',False) and sr_cfg.get('version','v1')=='v2':
+        from cdgr_gagtsr_v2.model import CDGRGAGTSRV2
+        return CDGRGAGTSRV2(cfg,verbose=verbose)
+    if cfg.get('model',{}).get('tir_roi_gagtsr',{}).get('enabled',False):
+        from cdgr_gagtsr.model import CDGRGAGTSR
+        return CDGRGAGTSR(cfg,verbose=verbose)
     # CDGR_JCE_FACTORY_V1
     if cfg.get('model',{}).get('jce',{}).get('enabled',False):
         from cdgr_jce.model import CDGRJCE
