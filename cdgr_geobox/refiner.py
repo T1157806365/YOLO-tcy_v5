@@ -114,6 +114,10 @@ class CenterDecoupledAligner(nn.Module):
     def __init__(self, base: nn.Module, cfg: Mapping):
         super().__init__()
         self.base = base
+        # CDGR_NO_ALIGNMENT_V1
+        self.no_alignment = bool(cfg.get('no_alignment', False))
+        if self.no_alignment:
+            print('[NO ALIGN] identity geometry S=(1,1), t=(0,0); targetness/ROI preserved', flush=True)
         channels = int(cfg.get('p3_channels', 512))
         self.residual = LocalCenterScaleResidual(
             channels=channels,
@@ -143,6 +147,9 @@ class CenterDecoupledAligner(nn.Module):
                       scale_to_index: Mapping[int, int],
                       rgb_valid_mask=None, tir_valid_mask=None,
                       return_debug: bool = False):
+        if self.no_alignment:
+            return _cdgr_noalign_pyramid(self, rgb_features, tir_features, scale_to_index,
+                                         rgb_valid_mask, tir_valid_mask, return_debug)
         original_aligned, info = self.base.align_pyramid(
             rgb_features, tir_features, scale_to_index,
             rgb_valid_mask=rgb_valid_mask, tir_valid_mask=tir_valid_mask,
@@ -216,3 +223,74 @@ class CenterDecoupledAligner(nn.Module):
                 return_debug=False, rgb_valid_mask=None, tir_valid_mask=None):
         return self.align_pyramid(rgb_features, tir_features, scale_to_index,
                                   rgb_valid_mask, tir_valid_mask, return_debug)
+
+
+# CDGR_NO_ALIGNMENT_V1_HELPER
+def _cdgr_noalign_pyramid(self, rgb_features, tir_features, scale_to_index,
+                          rgb_valid_mask=None, tir_valid_mask=None,
+                          return_debug=False):
+    # Keep the original targetness / coarse anchor networks for ROI search.
+    # Do NOT run correlation, fine translation, moment scale or CDGR residual.
+    from models.modules.alignment.rlsfa_gtga_centered import (
+        resize_mask, erode_safe_mask, normalized_power_distribution,
+        distribution_center, local_target_distribution)
+    u = self.unit
+    idx = int(scale_to_index[self.reference_scale])
+    r = u.rgb_proj(rgb_features[idx])
+    t = u.tir_proj(u._resize_like(tir_features[idx], rgb_features[idx]))
+    rl = u.rgb_target_head(r)
+    tl = u.tir_target_head(t)
+    cl = u.coarse_target_head(torch.cat((r, t, (r-t).abs()), dim=1))
+    rp, tp, cp = rl.sigmoid(), tl.sigmoid(), cl.sigmoid()
+    rv = resize_mask(rgb_valid_mask, rp)
+    tv = resize_mask(tir_valid_mask, tp)
+    anchor = distribution_center(normalized_power_distribution(cp, rv, power=u.anchor_power))
+    rsafe = erode_safe_mask(rv, u.moment_border_margin)
+    tsafe = erode_safe_mask(tv, u.moment_border_margin)
+    _, _, rr = local_target_distribution(rp, anchor, rsafe, u.local_window_sigma, u.moment_power)
+    _, _, tr = local_target_distribution(tp, anchor, tsafe, u.local_window_sigma, u.moment_power)
+    rs = (rr.float() * rv.float()).clamp(0, 1)
+    ts = (tr.float() * rv.float()).clamp(0, 1)
+    product = rs * ts
+    joint = torch.where(product > 0, product.clamp_min(1e-6).sqrt(), torch.zeros_like(product))
+    multi = torch.cat((rs, ts, joint), 1)
+    scale = torch.ones_like(anchor, dtype=torch.float32)
+    trans = torch.zeros_like(scale)
+    off = trans.reshape(-1, 2, 1, 1)
+    aligned = list(tir_features)
+    support, guidance = {}, {}
+    for level in self.apply_scales:
+        i = int(scale_to_index[level])
+        if aligned[i].shape != rgb_features[i].shape:
+            raise RuntimeError('NoAlign requires equal semantic feature shapes; refusing hidden resize')
+        v = F.interpolate(multi, size=rgb_features[i].shape[-2:], mode='bilinear', align_corners=False)
+        support[level] = v[:,2:3]
+        guidance[level] = dict(multi_target_guidance=v, rgb_target_support=v[:,0:1],
+                               aligned_tir_target_support=v[:,1:2], joint_target_support=v[:,2:3])
+    debug = dict(rgb_target_logits=rl, tir_target_logits=tl, coarse_targetness_logits=cl,
+                 coarse_anchor=anchor, coarse_offset=off, sampling_scale=scale,
+                 sampling_translation=trans, rgb_valid_mask=rv, tir_valid_mask=tv,
+                 source_center=anchor, rgb_local_targetness=rr, tir_local_targetness=tr,
+                 multi_target_guidance=multi)
+    info = dict(enabled=False, type='identity_no_alignment', algorithm='identity',
+                reference_scale=self.reference_scale, apply_scales=list(self.apply_scales),
+                coarse_anchor=anchor, source_center=anchor,
+                sampling_scale=scale, sampling_translation=trans,
+                sampling_scale_raw_gtga=scale, sampling_translation_raw_gtga=trans,
+                coarse_offset=off, coarse_offset_initial=off, fine_offset=off,
+                refined_offset=off, multi_target_guidance=multi,
+                rgb_target_support=rs, aligned_tir_target_support=ts,
+                joint_target_support=joint, bhlr_guidance_map=joint,
+                support_by_scale=support, guidance_by_scale=guidance,
+                coarse_local_soft_enabled=False, coarse_gmls_enabled=False,
+                gmls_v2_correction_enabled=False, fine_translation_enabled=False,
+                has_fine_translation=False, has_frequency_refinement=False,
+                has_scale_candidate_search=False, center_preserving_scale=False)
+    if return_debug:
+        info['scale_debug'] = {self.reference_scale: debug}
+        info['debug'] = debug
+    z = anchor.detach().new_zeros(())
+    self.last_stats = dict(cdgr_center_shift_px=z, cdgr_scale_log_residual=z,
+                           cdgr_scale_saturation_rate=z)
+    return aligned, info
+

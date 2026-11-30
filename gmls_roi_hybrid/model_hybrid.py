@@ -172,6 +172,9 @@ class GMLSV2OneHeadHybrid(GMLSV2ROISingleHead):
             center_grad_scale=self.center_grad_scale if train_rois else 0.,
             geometry_grad_scale=self.geometry_grad_scale if train_rois else 0.,
             tir_size=getattr(self,'local_tir_roi_size',None),  # CDGR_SMF_LOCAL_TIR_SIZE_V1
+            rgb_semantic_source=(repeat(batch['rgb_semantic_img'])
+                if self.cfg['model']['roi_single_head'].get('local_rgb_source', 'native') == 'semantic'
+                else None),  # CDGR_ALIGN_NOHR_V1
             gagtsr_reconstruct=getattr(self,'_gagtsr_reconstruct',None),  # CDGR_GAGTSR_V1
             gagtsr_source=batch['tir_img'],
             tir_reconstruct=getattr(self,'_reconstruct_tir_roi',None),  # CDGR_GSAR_V1

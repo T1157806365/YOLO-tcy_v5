@@ -5,38 +5,24 @@ traincc: |
   nohup env CDGR_ALIGN_BACKEND=fft \
     GMLS_V2_EVAL_MODE=auto \
     python -u train_gmls_roi_hybrid.py \
-    --cfg configs/experiments/cdgr_gsar/uavcb_center_decoupled_geometry_refinement_geobox_100e_A_only_dmls_fft_gcds_gagtsr_v2.yaml \
-    > logs/UAVCB_CDGR_GAGTSR_V2_100e.log 2>&1 &
-  echo $! > pid/UAVCB_CDGR_GAGTSR_V2_100e.pid
-  tail -f logs/UAVCB_CDGR_GAGTSR_V2_100e.log
+    --cfg configs/experiments/cdgr_geobox/uavcb_center_decoupled_geometry_refinement_geobox_100e_A_only_dmls_fft_gcds_noalign.yaml \
+    > logs/UAVCB_CDGR_GCDS_NoAlign_100e.log 2>&1 &
+  echo $! > pid/UAVCB_CDGR_GCDS_NoAlign_100e.pid
+  tail -f logs/UAVCB_CDGR_GCDS_NoAlign_100e.log
 
   conda activate tcy
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
   CDGR_ALIGN_BACKEND=fft \
   GMLS_V2_EVAL_MODE=auto \
-  python val_cdgr_gagtsr.py \
-    --cfg configs/experiments/cdgr_gsar/uavcb_center_decoupled_geometry_refinement_geobox_100e_A_only_dmls_fft_gcds_gagtsr_v2.yaml \
-    --weights runs/cdgr_gsar/yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_A_only_dmls_fft_gcds_56_gagtsr_v2/weights/best.pt \
+  python val_cdgr_geobox.py \
+    --cfg configs/experiments/cdgr_geobox/uavcb_center_decoupled_geometry_refinement_geobox_100e_A_only_dmls_fft_gcds_noalign.yaml \
+    --weights runs/cdgr_geobox/yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_A_only_dmls_fft_gcds_56_NoAlign/weights/best.pt \
     --split test \
     --device 2 \
     --batch 4 \
     --workers 4 \
     --warmup 3 \
     --plots
-
-  conda activate tcy
-  cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
-  CDGR_ALIGN_BACKEND=fft \
-  GMLS_V2_EVAL_MODE=auto \
-  python visualize_cdgr_gagtsr_full.py \
-    --cfg configs/experiments/cdgr_gsar/uavcb_center_decoupled_geometry_refinement_geobox_100e_A_only_dmls_fft_gcds_gagtsr.yaml \
-    --weights runs/cdgr_gsar/yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_A_only_dmls_fft_gcds_56_gagtsr/weights/best.pt \
-    --split test \
-    --device 2 \
-    --first-n 20 \
-    --conf 0.25 \
-    --canvas 640 \
-    --save-arrays
 model:
   variant: rlsfa_gtga_centered_bhlr_v2
   name: yolo26m
@@ -56,7 +42,7 @@ model:
     coarse_radius: 20
     coarse_temperature: 0.1
     use_targetness_for_correlation: true
-    coarse_local_soft_enabled: true
+    coarse_local_soft_enabled: false
     coarse_local_radius: 6
     coarse_local_temperature: 0.1
     coarse_gmls_enabled: false
@@ -69,7 +55,7 @@ model:
     gmls_v2_correction_enabled: false
     gmls_v2_quality_hidden: 32
     gmls_v2_route_logit_margin: 0.2
-    fine_translation_enabled: true
+    fine_translation_enabled: false
     fine_translation_radius: 2
     fine_translation_temperature: 0.05
     anchor_power: 4.0
@@ -121,26 +107,7 @@ model:
     patch_radius: 0.12
     max_center_shift_semantic_px: 24.0
     max_log_scale: 0.5
-  tir_roi_gagtsr:
-    enabled: true
-    channels: 32
-    blocks: 6
-    patch_size: 128
-    fg_weight: 0.5
-    edge_weight: 0.1
-    cons_weight: 0.5
-    lambda_rec: 1.0
-    rec_warmup: 1
-    load_sr_pretrained: false
-    version: v2
-    alpha_t: 0.25
-    alpha_rt: 0.25
-    t_weight: 0.5
-    gain_weight: 0.5
-    gain_relative: 0.02
-    sr_lr: 0.0002
-    sr_weight_decay: 0.0001
-    sr_grad_clip: 1.0
+    no_alignment: true
 data:
   rgb: /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5/configs/datasets/UAV-CB-RGB.yaml
   tir: /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5/configs/datasets/UAV-CB-TIR.yaml
@@ -207,8 +174,8 @@ loss:
     enabled: true
     lambda_alignment: 0.2
     lambda_anchor: 1.0
-    lambda_coarse: 1.0
-    lambda_scale: 1.0
+    lambda_coarse: 0.0
+    lambda_scale: 0.0
     lambda_targetness: 0.2
     smooth_l1_beta: 1.0
     targetness_alpha: 0.75
@@ -221,15 +188,15 @@ loss:
     v2_quality_iou_weight: 0.8
     v2_quality_advantage: 0.05
     v2_route_target_temperature: 0.05
-    lambda_final_center: 0.25
+    lambda_final_center: 0.0
     final_center_norm_px: 8.0
     final_center_beta: 0.5
     final_center_warmup_epochs: 10
-    lambda_final_size: 0.05
-    lambda_final_giou: 0.1
+    lambda_final_size: 0.0
+    lambda_final_giou: 0.0
     final_size_beta: 0.2
     final_box_warmup_epochs: 10
-    lambda_corr_distribution: 0.5
+    lambda_corr_distribution: 0.0
     corr_distribution_temperature: 0.1
     corr_target_sigma: 1.5
     corr_loss_warmup_epochs: 5
@@ -246,5 +213,5 @@ eval:
   crop_nms_iou: 0.5
   max_det: 300
 output:
-  project: runs/cdgr_gsar
-  name: yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_A_only_dmls_fft_gcds_56_gagtsr_v2
+  project: runs/cdgr_geobox
+  name: yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_A_only_dmls_fft_gcds_56_NoAlign

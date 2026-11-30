@@ -14,7 +14,7 @@ traincc: |
     --cfg configs/experiments/cdgr_gsar/uavcb_cdgr_gsar_100e.yaml \
     --weights runs/cdgr_gsar/yolo26m_UAVCB_CDGR_GSAR_100e_seed0/weights/best.pt \
     --split test \
-    --device 6 \
+    --device 2 \
     --batch 2 \
     --workers 4 \
     --warmup 3 \

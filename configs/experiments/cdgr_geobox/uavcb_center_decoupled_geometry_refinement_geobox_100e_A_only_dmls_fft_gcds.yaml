@@ -6,9 +6,9 @@ traincc: |
     GMLS_V2_EVAL_MODE=auto \
     python -u train_gmls_roi_hybrid.py \
     --cfg configs/experiments/cdgr_geobox/uavcb_center_decoupled_geometry_refinement_geobox_100e_A_only_dmls_fft_gcds.yaml \
-    > logs/UAVCB_CDGR_GeoBox_100e_A_only_dmls_fft_gcds_56.log 2>&1 &
-  echo $! > pid/UAVCB_CDGR_GeoBox_100e_A_only_dmls_fft_gcds_56.pid
-  tail -f logs/UAVCB_CDGR_GeoBox_100e_A_only_dmls_fft_gcds_56.log
+    > logs/UAVCB_CDGR_GeoBox_100e_A_only_dmls_geometry_grad_scale0.log 2>&1 &
+  echo $! > pid/UAVCB_CDGR_GeoBox_100e_A_only_geometry_grad_scale0.pid
+  tail -f logs/UAVCB_CDGR_GeoBox_100e_A_only_dmls_geometry_grad_scale0.log
 
   conda activate tcy
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
@@ -16,9 +16,9 @@ traincc: |
   GMLS_V2_EVAL_MODE=auto \
   python val_cdgr_geobox.py \
     --cfg configs/experiments/cdgr_geobox/uavcb_center_decoupled_geometry_refinement_geobox_100e_A_only_dmls_fft_gcds.yaml \
-    --weights runs/cdgr_geobox/yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_A_only_dmls_fft_gcds_56/weights/best.pt \
+    --weights runs/cdgr_geobox/yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_A_only_dmls_fft_gcds_23/weights/best.pt \
     --split test \
-    --device 2 \
+    --device 4 \
     --batch 4 \
     --workers 4 \
     --warmup 3 \
@@ -86,7 +86,7 @@ model:
     temperature: 0.12
     anchor_mix: 0.3
     center_grad_scale: 0.1
-    geometry_grad_scale: 0.1
+    geometry_grad_scale: 0.0
     min_gt_visible: 0.6
     topk: 2
     p3_channels: 512
@@ -213,4 +213,4 @@ eval:
   max_det: 300
 output:
   project: runs/cdgr_geobox
-  name: yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_A_only_dmls_fft_gcds_56
+  name: yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_dmls_fft_gcds_geometry_grad_scale0

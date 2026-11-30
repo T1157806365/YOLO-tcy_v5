@@ -52,7 +52,7 @@ def sample_roi_pair(rgb_high: torch.Tensor, tir_full: torch.Tensor,
                     size: int = 640, geometry_grad_scale: float = 0.1,
                     center_grad_scale: float = 0.1, tir_size: int | None = None,
                     tir_reconstruct=None, tir_source=None,
-                    gagtsr_reconstruct=None, gagtsr_source=None):  # CDGR_GAGTSR_V1  # CDGR_GSAR_V1
+                    gagtsr_reconstruct=None, gagtsr_source=None, rgb_semantic_source=None):  # CDGR_GAGTSR_V1  # CDGR_GSAR_V1
     """Vectorized differentiable sampling with grid_sample(align_corners=True).
 
     RGB high B,3,H,W and TIR B,3,h,w are normalized to [0,1].
@@ -81,8 +81,23 @@ def sample_roi_pair(rgb_high: torch.Tensor, tir_full: torch.Tensor,
     yy, xx = torch.meshgrid(row, row, indexing='ij')
     xy_high = torch.stack((xx, yy), dim=-1)[None] + xy0[:, None, None, :]
     rgb_grid = 2.0 * xy_high / xy_high.new_tensor([max(w-1,1),max(h-1,1)]) - 1.0
-    rgb_roi = F.grid_sample(rgb_high.float(), rgb_grid, mode='bilinear',
-                            align_corners=True, padding_mode='border')
+    # CDGR_ALIGN_NOHR_V1: identical ROI support, but optionally read only semantic RGB pixels.
+    if rgb_semantic_source is None:
+        rgb_roi = F.grid_sample(rgb_high.float(), rgb_grid, mode='bilinear',
+                                align_corners=True, padding_mode='border')
+    else:
+        if rgb_semantic_source.ndim != 4 or rgb_semantic_source.shape[:2] != rgb_high.shape[:2]:
+            raise ValueError('Semantic RGB batch/channel mismatch')
+        if tuple(rgb_semantic_source.shape[-2:]) != tuple(sem_hw):
+            raise ValueError('Semantic RGB canvas mismatch')
+        rh0, ph0 = _meta_arrays(high_metas, c)
+        rs0, ps0 = _meta_arrays(sem_metas, c)
+        xy_rgb_sem = ((xy_high - ph0[:, None, None, :]) /
+                      rh0[:, None, None, :] * rs0[:, None, None, :] + ps0[:, None, None, :])
+        sh, sw = sem_hw
+        rgb_sem_grid = 2.0 * xy_rgb_sem / xy_rgb_sem.new_tensor([max(sw-1, 1), max(sh-1, 1)]) - 1.0
+        rgb_roi = F.grid_sample(rgb_semantic_source.float(), rgb_sem_grid, mode='bilinear',
+                                align_corners=True, padding_mode='border')
     rh, ph = _meta_arrays(high_metas, center_norm)
     rs, ps = _meta_arrays(sem_metas, center_norm)
     rh = rh[:,None]  # B,1,1,1
