@@ -16,9 +16,9 @@ traincc: |
   GMLS_V2_EVAL_MODE=auto \
   python val_cdgr_geobox.py \
     --cfg configs/experiments/cdgr_geobox/uavcb_center_decoupled_geometry_refinement_geobox_100e_A_only_dmls_fft_gcds.yaml \
-    --weights runs/cdgr_geobox/yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_A_only_dmls_fft_gcds_23/weights/best.pt \
+    --weights runs/cdgr_geobox/yolo26m_UAVCB_CenterDecoupled_GeoRefine_GeoBox_100e_seed0_dmls_fft_gcds_geometry_grad_scale0/weights/best.pt \
     --split test \
-    --device 4 \
+    --device 0 \
     --batch 4 \
     --workers 4 \
     --warmup 3 \
@@ -86,7 +86,7 @@ model:
     temperature: 0.12
     anchor_mix: 0.3
     center_grad_scale: 0.1
-    geometry_grad_scale: 0.0
+    geometry_grad_scale: 0.1
     min_gt_visible: 0.6
     topk: 2
     p3_channels: 512

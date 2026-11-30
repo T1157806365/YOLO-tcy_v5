@@ -1,0 +1,284 @@
+"""Independent training / validation for AGLP. No imports from legacy ROI patches."""
+from __future__ import annotations
+import argparse, os, sys, json, math, time, random
+from pathlib import Path
+from datetime import timedelta
+from contextlib import nullcontext
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, DistributedSampler, Subset
+from tqdm import tqdm
+import cv2
+from ultralytics.utils.metrics import DetMetrics
+from datasets.rsdt_dataset import build_rsdt_dataset
+from engine.runtime import load_config, set_seed, parse_device_ids, select_device, preprocess_batch, autocast_context, make_grad_scaler, synchronize
+from engine.evaluator import prepare_semantic_ground_truth, process_single_image, tensor_to_bgr
+from .model import AGLP
+
+
+def load_cfg(path):
+    cfg=load_config(path)
+    if cfg['model']['variant']!='aglp_acri_alga_v1':raise ValueError('Not AGLP config')
+    if cfg['model']['name']!='yolo26m' or cfg['model']['nc']!=1: raise ValueError('V1 supports YOLO26m single class')
+    m=cfg['model'];d=cfg['data'];a=m['acri'];al=m['alga'];t=cfg['train']
+    if d['rgb_semantic_imgsz']!=640 or d['tir_imgsz']!=640 or d['rgb_imgsz']!=1920:raise ValueError('V1 requires 1920/640/640 letterboxes')
+    if m['local_input']%32 or not 1<=a['topk']<=4 or not 32<=a['min_crop']<=a['max_crop']<=1920:raise ValueError('Invalid ROI settings')
+    if a['dim']%8 or a['dim']%a['heads'] or a['tokens']<2 or not al['multipliers'] or min(al['multipliers'])<=0:raise ValueError('Invalid attention/scale settings')
+    if t['batch']<1 or t['accumulate']<1 or t['epochs']<1:raise ValueError('Invalid training configuration')
+    return cfg
+
+
+def make_loader(cfg,split,batch,workers,rank=0,world=1):
+    d=cfg['data'];a=cfg['augment']; train=split=='train'
+    ds=build_rsdt_dataset(rgb_yaml=d['rgb'],tir_yaml=d['tir'],split=split,rgb_high_imgsz=d['rgb_imgsz'],rgb_semantic_imgsz=d['rgb_semantic_imgsz'],tir_imgsz=d['tir_imgsz'],pair_mode=d['pair_mode'],augment=train,fliplr=a.get('fliplr',.5),flipud=a.get('flipud',0.),photo_cfg=a if train else None,strict_pair=True)
+    collate=ds.collate_fn;sampler=None
+    if world>1:
+        if train:sampler=DistributedSampler(ds,num_replicas=world,rank=rank,shuffle=True,seed=cfg['train']['seed'],drop_last=False)
+        else:ds=Subset(ds,range(rank,len(ds),world))  # No duplicate validation samples.
+    loader=DataLoader(ds,batch_size=batch,num_workers=workers,shuffle=train and sampler is None,sampler=sampler,collate_fn=collate,pin_memory=torch.cuda.is_available(),persistent_workers=workers>0,drop_last=False)
+    return loader,sampler
+
+
+def summarize(c):
+    def div(a,b):return c.get(a,0)/c.get(b,1) if c.get(b,0)>0 else None
+    return dict(rgb_top1_coverage=div('rgb_top1','rgb_total'),rgb_topk_coverage=div('rgb_topk','rgb_total'),tir_prior_coverage=div('prior_covered','pair_total'),tir_coverage=div('tir_covered','pair_total'),joint_coverage=div('joint_covered','pair_total'),align_iou_conditional=div('align_iou_sum','eligible'),coarse_iou_conditional=div('coarse_iou_sum','eligible'),align_iou_top1_all=div('align_top1_sum','pair_total'),align_iou_topk_best_all=div('align_topk_best_sum','pair_total'),prior_center_err_px=div('prior_err_sum','eligible'),scale_log_error=div('scale_err_sum','eligible'),mean_rgb_roi_px=div('roi_px_sum','roi_count'),mean_tir_roi_w=div('tir_w_sum','roi_count'),mean_tir_roi_h=div('tir_h_sum','roi_count'),tir_valid_ratio=div('tir_valid_sum','roi_count'),roi_min_fraction=div('roi_min_count','roi_count'),roi_max_fraction=div('roi_max_count','roi_count'),eligible_rois=c.get('eligible',0),valid_pairs=c.get('pair_total',0),total_rgb_gt=c.get('rgb_total',0))
+
+
+class Meter:
+    def __init__(self,model):
+        self.model=model;self.handles=[];self.ops=0;self.enabled=False
+        def hook(m,inp,out):
+            if not self.enabled or not torch.is_tensor(out):return
+            if isinstance(m,torch.nn.Conv2d):self.ops+=2*out.numel()*(m.in_channels//m.groups)*math.prod(m.kernel_size)
+            elif isinstance(m,torch.nn.Linear):self.ops+=2*out.numel()*m.in_features
+        for m in model.modules():
+            if isinstance(m,(torch.nn.Conv2d,torch.nn.Linear)):self.handles.append(m.register_forward_hook(hook))
+    def close(self):
+        for h in self.handles:h.remove()
+
+
+def preview(batch,pred,x,idx,path):
+    # Full-frame RGB/TIR with adaptive actual crops; first ROI pair also saved.
+    p=x['p'];g=x['g'];k=p['origin'].shape[1];r=tensor_to_bgr(batch['rgb_img'][idx]);t=tensor_to_bgr(batch['tir_img'][idx]);h,w=r.shape[:2];ht,wt=t.shape[:2];colors=[(255,160,20),(70,210,220),(180,70,230),(40,180,80)]
+    for j in range(k):
+        color=colors[j];o=p['origin'][idx,j];z=p['extent'][idx,j];a=p['anchor'][idx,j];c=g['center'][idx*k+j];s=g['scale'][idx*k+j];qo=c-a*s
+        def rect(im,lo,hi,wh):
+            lo=(lo*lo.new_tensor(wh)).detach().cpu().int().tolist();hi=(hi*hi.new_tensor(wh)).detach().cpu().int().tolist();cv2.rectangle(im,tuple(lo),tuple(hi),color,2)
+        rect(r,o,o+z,(w,h));rect(t,qo,qo+s,(wt,ht))
+        pc=p['tir_center'][idx,j];pe=p['tir_search_extent'][idx,j];rect(t,pc-pe/2,pc+pe/2,(wt,ht))
+    sem=tensor_to_bgr(batch['rgb_semantic_img'][idx]);gt=prepare_semantic_ground_truth(batch,idx)
+    for bb in gt['bboxes'].detach().cpu().int().tolist():cv2.rectangle(sem,tuple(bb[:2]),tuple(bb[2:]),(0,255,0),2)
+    for bb,conf in zip(pred['bboxes'].detach().cpu().int().tolist(),pred['conf'].detach().cpu().tolist()):
+        if conf>=.25:cv2.rectangle(sem,tuple(bb[:2]),tuple(bb[2:]),(0,220,255),2)
+    tiles=[cv2.resize(r,(640,640)),cv2.resize(t,(640,640)),sem,tensor_to_bgr(x['rgb'][idx*k]),tensor_to_bgr(x['tir'][idx*k])]
+    tiles=[cv2.resize(z,(480,480)) for z in tiles]
+    path.parent.mkdir(parents=True,exist_ok=True);cv2.imwrite(str(path),np.concatenate(tiles,axis=1))
+
+
+@torch.no_grad()
+def evaluate(net,loader,device,cfg,rank=0,world=1,plots=None,benchmark=False,warmup=3):
+    net.eval();ev=cfg['eval'];records=[];counts={};seen=0;seconds=0.;meter=Meter(net) if benchmark else None
+    try:
+        for bi,batch in enumerate(tqdm(loader,desc='AGLP val/test',disable=rank!=0)):
+            batch=preprocess_batch(batch,device);n=len(batch['rgb_img'])
+            if benchmark and bi==0:
+                for _ in range(warmup):
+                    with autocast_context(device,cfg['train']['amp']): net.predict(batch)
+            if meter:meter.enabled=True
+            synchronize(device);start=time.perf_counter()
+            with autocast_context(device,cfg['train']['amp']):preds,x=net.predict(batch)
+            synchronize(device);seconds+=time.perf_counter()-start
+            if meter:meter.enabled=False
+            c=net.diagnostics(batch,x)
+            for key,v in c.items():counts[key]=counts.get(key,0)+v
+            iouv=torch.linspace(.5,.95,10,device=device)
+            for i,p in enumerate(preds):
+                gt=prepare_semantic_ground_truth(batch,i);tc=gt['cls'].float().cpu().numpy()
+                records.append(dict(tp=process_single_image(p,gt,iouv),conf=p['conf'].float().cpu().numpy(),pred_cls=p['cls'].float().cpu().numpy(),target_cls=tc,target_img=np.unique(tc),im_name=str(batch['rgb_path'][i])))
+                if plots is not None and seen+i<ev.get('preview_num',8):preview(batch,p,x,i,Path(plots)/f'{seen+i:04d}.jpg')
+            seen+=n
+    finally:
+        if meter:meter.close()
+    pack=(records,counts,seen,seconds,0 if meter is None else meter.ops)
+    if world>1:
+        gathered=[None]*world if rank==0 else None;dist.gather_object(pack,gathered,dst=0)
+        if rank!=0:return None
+    else:gathered=[pack]
+    records=[];counts={};seen=0;seconds=0.;ops=0
+    for rec,c,n,s,f in gathered:
+        records+=rec;seen+=n;seconds+=s;ops+=f
+        for key,v in c.items():counts[key]=counts.get(key,0)+v
+    if not seen:raise RuntimeError('Empty evaluation split')
+    metric=DetMetrics(names=net.names)
+    for rec in records:metric.update_stats(rec)
+    metric.process(plot=False);p,r,a50,ap=map(float,metric.mean_results())
+    out=dict(P=p,R=r,AP50=a50,AP75=float(metric.box.map75),AP5095=ap,images=seen,**summarize(counts),counts=counts)
+    if benchmark:out.update(params_M=sum(p.numel() for p in net.parameters())/1e6,FLOPs_G_conv_linear=ops/seen/1e9,FPS=seen/max(seconds,1e-8),seconds=seconds)
+    return out
+
+
+def atomic_save(obj,path):
+    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True);tmp=path.with_suffix('.tmp');torch.save(obj,tmp);os.replace(tmp,path)
+
+
+
+# AGLP_PRETTY_LOGS_V1
+def _log_num(v, digits=5):
+    return 'N/A' if v is None or not math.isfinite(float(v)) else f'{float(v):.{digits}f}'
+
+
+def _log_fields(obj, keys, digits=5):
+    return ' '.join(f'{key}={_log_num(obj.get(key),digits)}' for key in keys)
+
+
+def _pretty_epoch(e, cfg, sums, report, lr, train_seconds, gpu_mem, val_seconds, skips):
+    tc=cfg['train']; lc=cfg['loss']; k=cfg['model']['acri']['topk']
+    ramp=min(1.,(e+1)/max(tc['align_warmup'],1))
+    print(f'\n[EPOCH {e+1:03d}/{tc["epochs"]}] LR={lr:.9g} train={train_seconds:.1f}s GPU_mem={gpu_mem:.2f}GiB skipped_steps={skips}',flush=True)
+    print('[TRAIN LOCAL] '+_log_fields(sums,('det','total')))
+    print('[TRAIN ACRI] '+_log_fields(sums,('proposal','association','range_loss'))+f' proposal_weighted={lc["proposal"]*sums["proposal"]:.5f}')
+    print('[TRAIN ALGA] '+_log_fields(sums,('align','align_corr','align_center','align_size','align_giou','align_query')))
+    print(f'[ALIGN WEIGHT] align_weighted={lc["alignment"]*ramp*sums["align"]:.5f} align_ramp={ramp:.5f}')
+    print('[TRAIN ROI] '+_log_fields(sums,('positive','tir_valid','gt_assisted'))+f' RGB_size={sums["roi_px"]:.2f}px TIR_size={sums["tir_roi_w"]:.2f}x{sums["tir_roi_h"]:.2f}px')
+    if report is None: return
+    c=report.get('counts',{})
+    print('[VAL SINGLE] '+_log_fields(report,('P','R','AP50','AP75','AP5095')).replace('AP5095=','AP50:95='))
+    print(f'[VAL ACRI Top-{k}] '+_log_fields(report,('rgb_top1_coverage','rgb_topk_coverage','tir_prior_coverage'),4)+f' RGB_hit={c.get("rgb_topk","N/A")}/{report.get("total_rgb_gt","N/A")} prior_center_err={_log_num(report.get("prior_center_err_px"),2)}px')
+    print('[VAL ROI SIZE] '+f'RGB_mean={_log_num(report.get("mean_rgb_roi_px"),2)}px TIR_mean={_log_num(report.get("mean_tir_roi_w"),2)}x{_log_num(report.get("mean_tir_roi_h"),2)}px '+_log_fields(report,('roi_min_fraction','roi_max_fraction'),4))
+    print('[VAL ALGA] '+_log_fields(report,('coarse_iou_conditional','align_iou_conditional','align_iou_top1_all','align_iou_topk_best_all'),4))
+    print('[VAL JOINT] '+_log_fields(report,('tir_coverage','joint_coverage','tir_valid_ratio','scale_log_error'),4)+f' joint_hit={c.get("joint_covered","N/A")}/{report.get("valid_pairs","N/A")}')
+    print(f'[VAL SUMMARY] images={report["images"]} eligible_rois={report.get("eligible_rois","N/A")} valid_pairs={report.get("valid_pairs","N/A")} RoIs={c.get("roi_count","N/A")} ROIs/img={_log_num(c.get("roi_count")/report["images"] if c.get("roi_count") is not None and report["images"] else None,2)} val_seconds={val_seconds:.1f}',flush=True)
+
+
+def _best_epoch_from_history(run, best, best_align, last_epoch):
+    ap_epoch=align_epoch=None
+    path=run/'history.jsonl'
+    if not path.is_file():return ap_epoch,align_epoch
+    for line in path.read_text().splitlines():
+        try:
+            row=json.loads(line);v=row.get('val');ep=int(row['epoch'])
+            if not v or ep>last_epoch:continue
+            if ap_epoch is None and v.get('AP5095')==best:ap_epoch=ep
+            if align_epoch is None and v.get('align_iou_top1_all')==best_align:align_epoch=ep
+        except (ValueError,TypeError,KeyError):continue
+    return ap_epoch,align_epoch
+
+
+def train_main():
+    p=argparse.ArgumentParser();p.add_argument('--cfg',required=True);p.add_argument('--device');p.add_argument('--resume');p.add_argument('--smoke',action='store_true');args=p.parse_args();cfg=load_cfg(args.cfg);tc=cfg['train'];dev=args.device if args.device is not None else tc['device'];ids=parse_device_ids(dev)
+    world=int(os.environ.get('WORLD_SIZE','1'));rank=int(os.environ.get('RANK','0'));local=int(os.environ.get('LOCAL_RANK','0'))
+    if world==1 and len(ids)>1 and not args.smoke:
+        env=dict(os.environ);env['CUDA_VISIBLE_DEVICES']=','.join(map(str,ids));argv=[sys.executable,'-m','torch.distributed.run','--standalone',f'--nproc_per_node={len(ids)}','-m','aglp.train','--cfg',args.cfg,'--device',','.join(map(str,ids))]
+        if args.resume:argv+=['--resume',args.resume]
+        os.execvpe(sys.executable,argv,env)
+    if world>1:
+        idx=local if os.environ.get('CUDA_VISIBLE_DEVICES') else ids[local];torch.cuda.set_device(idx);device=torch.device('cuda',idx);dist.init_process_group('nccl',timeout=timedelta(hours=3))
+    else:device=select_device(ids[0] if ids else 'cpu')
+    try:
+        set_seed(tc['seed']+rank,tc.get('deterministic',False));bs=1 if args.smoke else tc['batch']//world;acc=1 if args.smoke else tc['accumulate']
+        if not args.smoke and (tc['batch']%world or bs<1):raise ValueError('Global batch must be divisible by world size')
+        net=AGLP(cfg,pretrained=not bool(args.resume),verbose=rank==0).to(device);opt=torch.optim.SGD(net.parameters(),lr=tc['lr0'],momentum=tc['momentum'],weight_decay=tc['weight_decay'],nesterov=True)
+        sched=torch.optim.lr_scheduler.LambdaLR(opt,lambda e:tc['lrf']+(1-tc['lrf'])*(1+math.cos(math.pi*min(e,tc['epochs'])/tc['epochs']))/2)
+        scaler=torch.amp.GradScaler('cuda',enabled=bool(tc['amp'] and device.type=='cuda'),init_scale=tc.get('amp_init_scale',1024.));run=Path(cfg['output']['project'])/cfg['output']['name'];start=0;best=-1.;best_align=-1.
+        if args.resume:
+            ck=torch.load(args.resume,map_location='cpu',weights_only=False)
+            if ck['architecture']!=net.architecture:raise ValueError('Wrong architecture')
+            for key in ('model','data','loss','augment'):
+                if ck['config'][key]!=cfg[key]:raise ValueError(f'Resume configuration mismatch: {key}')
+            if any(ck['config']['train'][key]!=tc[key] for key in ('batch','accumulate','epochs','lr0','lrf','momentum','weight_decay')):raise ValueError('Resume optimizer configuration mismatch')
+            net.load_state_dict(ck['model'],strict=True);opt.load_state_dict(ck['optimizer']);sched.load_state_dict(ck['scheduler']);scaler.load_state_dict(ck['scaler']);start=ck['epoch']+1;best=ck['best'];best_align=ck.get('best_align',-1.)
+            # Native E2ELoss may maintain internal training schedule; restored below after creation.
+            criterion_state=ck.get('criterion_state')
+        else:criterion_state=None
+        if not args.smoke and not args.resume and (run/'weights'/'last.pt').exists():raise FileExistsError(f'{run} already exists; use --resume or new output.name')
+        if rank==0 and not args.smoke:
+            run.mkdir(parents=True,exist_ok=True);(run/'config.json').write_text(json.dumps(cfg,indent=2,ensure_ascii=False))
+        tr,sampler=make_loader(cfg,'train',bs,0 if args.smoke else tc['workers'],rank,world)
+        va=None if args.smoke else make_loader(cfg,'val',tc['val_batch'],tc['val_workers'],rank,world)[0]
+        # Initialize native loss after .to(device), before DDP, so no lazy model state change.
+        net.detector.criterion=net.detector.init_criterion()
+        if args.smoke:net.acri.cfg=dict(net.acri.cfg,assist_prob=1.)
+        if criterion_state:
+            for key,value in criterion_state.items():setattr(net.detector.criterion,key,value)
+        model=DDP(net,device_ids=[device.index],broadcast_buffers=False,find_unused_parameters=True) if world>1 else net
+        print(f'[AGLP TRAIN] rank={rank}/{world} device={device} batch/rank={bs} accumulate={acc} epochs={tc["epochs"]} start={start}',flush=True)
+        best_epoch,best_align_epoch=_best_epoch_from_history(run,best,best_align,start) if rank==0 and args.resume else (None,None)
+        for e in range(start,tc['epochs']):
+            epoch_lr=float(opt.param_groups[0]['lr']);epoch_start=time.perf_counter()
+            if device.type=='cuda':torch.cuda.reset_peak_memory_stats(device)
+            net.set_epoch(e);model.train();opt.zero_grad(set_to_none=True);sums={};steps=0;skips=0
+            if sampler:sampler.set_epoch(e)
+            bar=tqdm(tr,desc=f'AGLP {e+1}/{tc["epochs"]}',disable=rank!=0)
+            for bi,batch in enumerate(bar):
+                batch=preprocess_batch(batch,device);window_start=bi//acc*acc;window=min(acc,len(tr)-window_start);boundary=(bi-window_start+1==window) or args.smoke
+                sync=model.no_sync() if world>1 and not boundary else nullcontext()
+                with sync:
+                    with autocast_context(device,tc['amp']):loss,stats=model(batch)
+                    valid=torch.isfinite(loss.detach()).to(torch.int32)
+                    if world>1:dist.all_reduce(valid,op=dist.ReduceOp.MIN)
+                    if not bool(valid):raise FloatingPointError(f'Non-finite forward loss at epoch {e+1} batch {bi}: {stats}')
+                    scaler.scale(loss/window).backward()
+                if boundary:
+                    scaler.unscale_(opt);norm=torch.nn.utils.clip_grad_norm_(net.parameters(),tc['grad_clip']);good=torch.isfinite(norm).to(torch.int32)
+                    if world>1:dist.all_reduce(good,op=dist.ReduceOp.MIN)
+                    if bool(good):scaler.step(opt);scaler.update()
+                    else:
+                        skips+=1
+                        if scaler.is_enabled():scaler.update(new_scale=max(scaler.get_scale()/2,1.))
+                        else:raise FloatingPointError('Non-finite gradient with AMP disabled')
+                    opt.zero_grad(set_to_none=True)
+                for key,val in stats.items():sums[key]=sums.get(key,0.)+float(val.detach())
+                steps+=1
+                if rank==0 and bi%15==0:bar.set_postfix(det=f'{float(stats["det"]):.3f}',proposal=f'{float(stats["proposal"]):.3f}',align=f'{float(stats["align"]):.3f}',roi=f'{float(stats["roi_px"]):.0f}',pos=f'{float(stats["positive"]):.2f}')
+                if args.smoke:
+                    if skips:raise FloatingPointError('Smoke gradient non-finite')
+                    if float(stats['positive'])==0.:
+                        if bi>=9:raise RuntimeError('Smoke found no positive geometry ROI in 10 batches')
+                        continue
+                    print('[SMOKE PASS] full model forward/backward/optimizer step', {key:float(v) for key,v in stats.items()},flush=True);return
+            if skips and skips>=math.ceil(len(tr)/acc):raise RuntimeError('All optimizer steps skipped')
+            sched.step()
+            crit=net.detector.criterion
+            # Preserve the branch's training convention: native criterion without manual schedule update.
+            if world>1:
+                keys=sorted(sums);v=torch.tensor([sums[key] for key in keys]+[steps],device=device,dtype=torch.float64);dist.all_reduce(v);sums={key:float(v[i]/v[-1].clamp_min(1)) for i,key in enumerate(keys)}
+                # Synchronize BN buffers before disjoint validation. Avoid DDP forward on uneven shards.
+                for buf in net.buffers():dist.broadcast(buf,src=0)
+            else:sums={key:v/max(steps,1) for key,v in sums.items()}
+            train_seconds=time.perf_counter()-epoch_start
+            gpu_mem=torch.cuda.max_memory_reserved(device)/1024**3 if device.type=='cuda' else 0.
+            val_start=time.perf_counter()
+            report=evaluate(net,va,device,cfg,rank,world) if (e+1)%tc['val_interval']==0 else None
+            val_seconds=time.perf_counter()-val_start
+            if rank==0:
+                _pretty_epoch(e,cfg,sums,report,epoch_lr,train_seconds,gpu_mem,val_seconds,skips)
+                improve=report is not None and report['AP5095']>best;align=report['align_iou_top1_all'] if report else None;aimprove=align is not None and align>best_align
+                if improve:best=report['AP5095'];best_epoch=e+1
+                if aimprove:best_align=align;best_align_epoch=e+1
+                print(f'[BEST] AP50:95={_log_num(best if best>=0 else None,6)} at epoch={best_epoch if best_epoch is not None else "N/A"} | AlignIoU_top1_all={_log_num(best_align if best_align>=0 else None,6)} at epoch={best_align_epoch if best_align_epoch is not None else "N/A"}',flush=True)
+                # The only native loss state we persist is simple schedule values, not criterion tensors/models.
+                cs={key:v for key,v in vars(crit).items() if isinstance(v,(int,float,bool)) and key in ('updates','one2many','one2one','o2m','o2o','total_epochs','epochs')}
+                ck=dict(architecture=net.architecture,model=net.state_dict(),optimizer=opt.state_dict(),scheduler=sched.state_dict(),scaler=scaler.state_dict(),criterion_state=cs,epoch=e,best=best,best_align=best_align,config=cfg)
+                atomic_save(ck,run/'weights'/'last.pt')
+                if improve:atomic_save(ck,run/'weights'/'best.pt')
+                if aimprove:atomic_save(ck,run/'weights'/'best_align.pt')
+                with (run/'history.jsonl').open('a') as f:f.write(json.dumps(dict(epoch=e+1,train=sums,val=report,best=best,best_align=best_align),allow_nan=False)+'\n')
+            if world>1:dist.barrier()
+    finally:
+        if dist.is_initialized():dist.destroy_process_group()
+
+
+def val_main():
+    p=argparse.ArgumentParser();p.add_argument('--cfg',required=True);p.add_argument('--weights',required=True);p.add_argument('--split',choices=['val','test'],default='test');p.add_argument('--device',default='0');p.add_argument('--batch',type=int,default=4);p.add_argument('--workers',type=int,default=4);p.add_argument('--warmup',type=int,default=3);p.add_argument('--plots',action='store_true');args=p.parse_args()
+    cfg=load_cfg(args.cfg);ck=torch.load(args.weights,map_location='cpu',weights_only=False)
+    if ck['architecture']!=AGLP.architecture:raise ValueError('Not AGLP checkpoint')
+    for key in ('model','data'):
+        if ck['config'][key]!=cfg[key]:raise ValueError(f'Checkpoint/config mismatch: {key}')
+    device=select_device(args.device);net=AGLP(cfg,pretrained=False).to(device);net.load_state_dict(ck['model'],strict=True);net.eval();net.set_epoch(ck['epoch']);print('[AGLP STRICT LOADED]',args.weights,'epoch',ck['epoch']+1,flush=True)
+    loader,_=make_loader(cfg,args.split,args.batch,args.workers);out=Path(args.weights).resolve().parent.parent/'evaluation'/args.split/Path(args.weights).stem;out.mkdir(parents=True,exist_ok=True)
+    report=evaluate(net,loader,device,cfg,plots=out/'previews' if args.plots else None,benchmark=True,warmup=args.warmup)
+    for key in ('P','R','AP50','AP75','AP5095'):print(f'{key} (%): {100*report[key]:.4f}')
+    print(json.dumps({key:v for key,v in report.items() if key not in ('counts','P','R','AP50','AP75','AP5095')},indent=2));report.update(checkpoint=str(Path(args.weights).resolve()),split=args.split,batch=args.batch,FLOPs_definition='2*MACs for Conv2d and Linear module hooks only; excludes functional grouped correlation, attention matmul, grid_sample and NMS',FPS_definition='Synchronized predict with adaptive ROI, all-scale matching and NMS, excludes preprocessing/data load')
+    (out/'summary.json').write_text(json.dumps(report,indent=2,allow_nan=False));print('[SAVED]',out)
