@@ -17,6 +17,40 @@ def sample(img, xy, padding='zeros'):
                          padding_mode=padding, align_corners=False)
 
 
+
+def square_context(center,scale,anchor,hw,rgb_centers,duplicate_iou=.85,context_fraction=.20,min_context_px=12.):
+    """Square acquisition windows enclosing the original affine footprint.
+    Inputs center/scale/anchor [B,K,2] in normalized TIR/RGB-local coordinates.
+    The second square is shifted into complementary context only when the
+    two square windows nearly duplicate. The original affine map is unchanged.
+    Padding is allowed at image edges: never clip a square into a rectangle.
+    """
+    dims=center.new_tensor([hw[1],hw[0]])
+    footprint_o=center-anchor*scale
+    midpoint=footprint_o+scale/2
+    side=(scale*dims).amax(-1,keepdim=True).clamp_min(1.)
+    extent=side/dims;origin=midpoint-extent/2
+    if center.shape[1]!=2:raise ValueError('square_context expects Top-2')
+    rect=torch.cat((origin,origin+extent),-1)
+    overlap=iou(rect[:,0],rect[:,1]).detach()
+    same=((midpoint[:,1]-midpoint[:,0])*dims).norm(dim=-1).detach()<1.
+    expand=((overlap>=duplicate_iou)|same).to(side.dtype)[:,None]
+    # Offset follows the RGB crop-center displacement, not the TIR target anchor.
+    direction=(rgb_centers[:,1]-rgb_centers[:,0]).detach()
+    den=direction.abs().amax(-1,keepdim=True)
+    default=torch.zeros_like(direction);default[:,0]=1.
+    direction=torch.where(den>1e-6,direction/den.clamp_min(1e-6),default)
+    # Never shift the second context toward the first square center.
+    displacement=((midpoint[:,1]-midpoint[:,0])*dims).detach()
+    direction=torch.where((direction*displacement).sum(-1,keepdim=True)<0,-direction,direction)
+    extra=expand*torch.maximum(side[:,1]*context_fraction,side.new_full(side[:,1].shape,min_context_px))
+    second_extent=(side[:,1]+extra)/dims
+    second_mid=midpoint[:,1]+direction*(extra/2)/dims
+    origin=torch.stack((origin[:,0],second_mid-second_extent/2),1)
+    extent=torch.stack((extent[:,0],second_extent),1)
+    return origin,extent
+
+
 def points(feat, xy):
     return sample(feat,xy[:,None,:,:]).squeeze(2).transpose(1,2)
 

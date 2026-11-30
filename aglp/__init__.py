@@ -1,1 +1,1 @@
-"""Independent adaptive geometric local perception, V1."""
+"""Independent adaptive geometric local perception, V2 (in-place upgrade)."""

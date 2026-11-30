@@ -1,0 +1,175 @@
+traincc: |
+  conda activate tcy
+  cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
+  mkdir -p logs pid
+  nohup python -u train_aglp.py \
+    --cfg configs/experiments/aglp/uavcb_aglp_v2_square_diverse_fft_D_100e.yaml \
+    > logs/UAVCB_AGLP_V2_FFT_D_100e.log 2>&1 &
+  echo $! > pid/UAVCB_AGLP_V2_FFT_D_100e.pid
+  tail -f logs/UAVCB_AGLP_V2_FFT_D_100e.log
+
+  conda activate tcy
+  cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
+  python -u val_aglp.py \
+    --cfg configs/experiments/aglp/uavcb_aglp_v2_square_diverse_fft_D_100e.yaml \
+    --weights runs/aglp/yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_100e_seed0/weights/best.pt \
+    --split test \
+    --device 6 \
+    --batch 4 \
+    --workers 4 \
+    --warmup 3 \
+    --plots
+
+  conda activate tcy
+  cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
+  python -u visualize_aglp_v2_square.py \
+    --weights runs/aglp/yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_100e_seed0/weights/best.pt \
+    --split test \
+    --device 6 \
+    --indices 0 100 200 300 400 500 600 \
+    --conf 0.25 \
+    --canvas 960
+model:
+  variant: aglp_acri_alga_v2
+  name: yolo26m
+  nc: 1
+  p3_channels: 512
+  local_input: 640
+  min_visible: 0.6
+  acri:
+    dim: 128
+    heads: 4
+    layers: 2
+    tokens: 32
+    topk: 2
+    min_crop: 320
+    max_crop: 960
+    context: 4.0
+    uncertainty_margin: 2.0
+    margin_px: 48.0
+    assist_prob: 0.8
+    assist_epochs: 30
+    candidate_pool: 32
+    range_softness: 48.0
+    recovery_expand: 1.6
+    complement_weight: 1.0
+    positive_radius: 0.1
+    hypotheses: 3
+    peak_radius: 2
+    center_diversity: true
+    center_sep_px: 48.0
+    center_sep_fraction: 0.12
+    center_diversity_weight: 0.15
+  alga:
+    channels: 32
+    kernel_radius: 7
+    local_radius: 2
+    temperature: 0.1
+    prior_weight: 0.35
+    border_penalty: 0.2
+    max_center_px: 24.0
+    max_log_scale: 0.5
+    target_sigma: 1.5
+    scale_sigma: 0.35
+    scale_x:
+    - 0.67
+    - 1.0
+    - 1.5
+    scale_y:
+    - 0.67
+    - 1.0
+    - 1.5
+    hypotheses: 5
+    p2_channels: 16
+    p2_radius: 4
+    p2_weight: 0.5
+    anchor_sigma: 0.1
+    anchor_radius: 0.25
+    quality_temperature: 0.15
+    use_fft: true
+    p2_kernel_radius: 3
+  p2_channels: 256
+  tir_square_context: true
+  tir_duplicate_iou: 0.85
+  tir_context_fraction: 0.2
+  tir_min_context_px: 12.0
+data:
+  rgb: configs/datasets/UAV-CB-RGB.yaml
+  tir: configs/datasets/UAV-CB-TIR.yaml
+  rgb_imgsz: 1920
+  rgb_semantic_imgsz: 640
+  tir_imgsz: 640
+  pair_mode: relative
+train:
+  device: 5,6
+  batch: 16
+  accumulate: 2
+  val_batch: 2
+  val_workers: 4
+  workers: 4
+  epochs: 100
+  lr0: 0.005
+  lrf: 0.01
+  momentum: 0.937
+  weight_decay: 0.0005
+  amp: true
+  seed: 0
+  deterministic: true
+  grad_clip: 10.0
+  align_warmup: 10
+  val_interval: 1
+  amp_init_scale: 32.0
+augment:
+  fliplr: 0.5
+  flipud: 0.0
+  rgb_photo_p: 0.85
+  rgb_brightness: 0.12
+  rgb_contrast: 0.18
+  rgb_gamma: 0.15
+  rgb_blur_p: 0.1
+  rgb_noise_p: 0.1
+  rgb_noise_std: 0.008
+  tir_photo_p: 0.75
+  tir_contrast: 0.18
+  tir_gamma: 0.16
+  tir_blur_p: 0.08
+  tir_noise_p: 0.15
+  tir_noise_std: 0.012
+loss:
+  box: 7.5
+  cls: 0.5
+  dfl: 1.5
+  det: 1.0
+  proposal: 0.5
+  alignment: 0.3
+  association: 0.5
+  corr: 1.0
+  center: 0.5
+  size: 0.5
+  giou: 1.0
+  query: 0.25
+  candidate_center: 1.0
+  candidate_size: 0.5
+  candidate_quality: 1.0
+  uncertainty: 0.5
+  coverage: 1.0
+  margin: 0.5
+  compact: 0.05
+  p2_corr: 0.5
+  anchor: 0.5
+  geometry_quality: 0.5
+eval:
+  conf: 0.001
+  iou: 0.7
+  crop_nms_iou: 0.5
+  max_det: 300
+  preview_num: 8
+output:
+  project: runs/aglp
+  name: yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_100e_seed0
+gradient:
+  align_to_feature: 0.1
+  det_to_geometry: 0.01
+  feedback_start: 20
+  feedback_ramp: 20
+  monitor_every: 20

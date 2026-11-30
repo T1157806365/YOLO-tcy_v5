@@ -20,12 +20,12 @@ from .model import AGLP
 
 def load_cfg(path):
     cfg=load_config(path)
-    if cfg['model']['variant']!='aglp_acri_alga_v1':raise ValueError('Not AGLP config')
-    if cfg['model']['name']!='yolo26m' or cfg['model']['nc']!=1: raise ValueError('V1 supports YOLO26m single class')
+    if cfg['model']['variant']!='aglp_acri_alga_v2':raise ValueError('Not AGLP config')
+    if cfg['model']['name']!='yolo26m' or cfg['model']['nc']!=1: raise ValueError('V2 supports YOLO26m single class')
     m=cfg['model'];d=cfg['data'];a=m['acri'];al=m['alga'];t=cfg['train']
-    if d['rgb_semantic_imgsz']!=640 or d['tir_imgsz']!=640 or d['rgb_imgsz']!=1920:raise ValueError('V1 requires 1920/640/640 letterboxes')
-    if m['local_input']%32 or not 1<=a['topk']<=4 or not 32<=a['min_crop']<=a['max_crop']<=1920:raise ValueError('Invalid ROI settings')
-    if a['dim']%8 or a['dim']%a['heads'] or a['tokens']<2 or not al['multipliers'] or min(al['multipliers'])<=0:raise ValueError('Invalid attention/scale settings')
+    if d['rgb_semantic_imgsz']!=640 or d['tir_imgsz']!=640 or d['rgb_imgsz']!=1920:raise ValueError('V2 requires 1920/640/640 letterboxes')
+    if m['local_input']%32 or a['topk']!=2 or not 32<=a['min_crop']<=a['max_crop']<=1920:raise ValueError('Invalid ROI settings')
+    if a['dim']%8 or a['dim']%a['heads'] or a['tokens']<2 or not al['scale_x'] or not al['scale_y'] or min(al['scale_x']+al['scale_y'])<=0:raise ValueError('Invalid attention/scale settings')
     if t['batch']<1 or t['accumulate']<1 or t['epochs']<1:raise ValueError('Invalid training configuration')
     return cfg
 
@@ -43,7 +43,7 @@ def make_loader(cfg,split,batch,workers,rank=0,world=1):
 
 def summarize(c):
     def div(a,b):return c.get(a,0)/c.get(b,1) if c.get(b,0)>0 else None
-    return dict(rgb_top1_coverage=div('rgb_top1','rgb_total'),rgb_topk_coverage=div('rgb_topk','rgb_total'),tir_prior_coverage=div('prior_covered','pair_total'),tir_coverage=div('tir_covered','pair_total'),joint_coverage=div('joint_covered','pair_total'),align_iou_conditional=div('align_iou_sum','eligible'),coarse_iou_conditional=div('coarse_iou_sum','eligible'),align_iou_top1_all=div('align_top1_sum','pair_total'),align_iou_topk_best_all=div('align_topk_best_sum','pair_total'),prior_center_err_px=div('prior_err_sum','eligible'),scale_log_error=div('scale_err_sum','eligible'),mean_rgb_roi_px=div('roi_px_sum','roi_count'),mean_tir_roi_w=div('tir_w_sum','roi_count'),mean_tir_roi_h=div('tir_h_sum','roi_count'),tir_valid_ratio=div('tir_valid_sum','roi_count'),roi_min_fraction=div('roi_min_count','roi_count'),roi_max_fraction=div('roi_max_count','roi_count'),eligible_rois=c.get('eligible',0),valid_pairs=c.get('pair_total',0),total_rgb_gt=c.get('rgb_total',0))
+    return dict(rgb_center_distance_px=div('rgb_center_distance_sum','roi_pair_count'),tir_center_distance_px=div('tir_center_distance_sum','roi_pair_count'),rgb_same_center_ratio=div('rgb_same_center_count','roi_pair_count'),tir_same_center_ratio=div('tir_same_center_count','roi_pair_count'),rgb_duplicate_index_ratio=div('rgb_duplicate_index_count','roi_pair_count'),rgb_pair_iou=div('rgb_pair_iou_sum','roi_pair_count'),tir_pair_iou=div('tir_pair_iou_sum','roi_pair_count'),tir_association_similarity=div('tir_association_similarity_sum','roi_pair_count'),tir_square_coverage=div('tir_square_covered','pair_total'),tir_square_valid_ratio=div('tir_square_valid_sum','roi_count'),rgb_top1_coverage=div('rgb_top1','rgb_total'),rgb_topk_coverage=div('rgb_topk','rgb_total'),tir_prior_coverage=div('prior_covered','pair_total'),tir_coverage=div('tir_covered','pair_total'),joint_coverage=div('joint_covered','pair_total'),align_iou_conditional=div('align_iou_sum','eligible'),coarse_iou_conditional=div('coarse_iou_sum','eligible'),align_iou_top1_all=div('align_top1_sum','pair_total'),align_iou_topk_best_all=div('align_topk_best_sum','pair_total'),prior_center_err_px=div('prior_err_sum','eligible'),scale_log_error=div('scale_err_sum','eligible'),mean_rgb_roi_px=div('roi_px_sum','roi_count'),mean_tir_roi_w=div('tir_w_sum','roi_count'),mean_tir_roi_h=div('tir_h_sum','roi_count'),tir_valid_ratio=div('tir_valid_sum','roi_count'),roi_min_fraction=div('roi_min_count','roi_count'),roi_max_fraction=div('roi_max_count','roi_count'),eligible_rois=c.get('eligible',0),valid_pairs=c.get('pair_total',0),total_rgb_gt=c.get('rgb_total',0),roi2_exclusive_coverage=div('roi2_exclusive','rgb_total'),top1_center_error_high_px=div('candidate_center_sum','pair_total'),error_calibration=div('error_calibrated','eligible'),quality_rank_accuracy=div('quality_rank_hit','quality_rank_count'),tir_hypothesis_coverage=div('hyp_hit','pair_total'),hr_anchor_before_px=div('anchor_before_sum','eligible'),hr_anchor_after_px=div('anchor_after_sum','eligible'),p2_iou_conditional=div('p2_iou_sum','eligible'),geometry_quality_mae=div('quality_error_sum','quality_count'),roi_near_min_fraction=div('roi_near_min','roi_count'),roi_near_max_fraction=div('roi_near_max','roi_count'),roi_lt480_fraction=div('roi_lt480','roi_count'),roi_480_640_fraction=div('roi_480_640','roi_count'),roi_ge640_fraction=div('roi_ge640','roi_count'),error_x_calibration=div('error_x_calibrated','eligible'),error_y_calibration=div('error_y_calibrated','eligible'),**{f'tir_weight_p{j}_mean':div(f'weight_p{j}_sum','roi_count') for j in (3,4,5)})
 
 
 class Meter:
@@ -63,10 +63,10 @@ def preview(batch,pred,x,idx,path):
     # Full-frame RGB/TIR with adaptive actual crops; first ROI pair also saved.
     p=x['p'];g=x['g'];k=p['origin'].shape[1];r=tensor_to_bgr(batch['rgb_img'][idx]);t=tensor_to_bgr(batch['tir_img'][idx]);h,w=r.shape[:2];ht,wt=t.shape[:2];colors=[(255,160,20),(70,210,220),(180,70,230),(40,180,80)]
     for j in range(k):
-        color=colors[j];o=p['origin'][idx,j];z=p['extent'][idx,j];a=p['anchor'][idx,j];c=g['center'][idx*k+j];s=g['scale'][idx*k+j];qo=c-a*s
+        color=colors[j];o=p['origin'][idx,j];z=p['extent'][idx,j];a=g['anchor'][idx*k+j];c=g['center'][idx*k+j];s=g['scale'][idx*k+j];qo=c-a*s
         def rect(im,lo,hi,wh):
             lo=(lo*lo.new_tensor(wh)).detach().cpu().int().tolist();hi=(hi*hi.new_tensor(wh)).detach().cpu().int().tolist();cv2.rectangle(im,tuple(lo),tuple(hi),color,2)
-        rect(r,o,o+z,(w,h));rect(t,qo,qo+s,(wt,ht))
+        rect(r,o,o+z,(w,h));so=x['tir_origin'][idx*k+j];sz=x['tir_extent'][idx*k+j];rect(t,so,so+sz,(wt,ht))
         pc=p['tir_center'][idx,j];pe=p['tir_search_extent'][idx,j];rect(t,pc-pe/2,pc+pe/2,(wt,ht))
     sem=tensor_to_bgr(batch['rgb_semantic_img'][idx]);gt=prepare_semantic_ground_truth(batch,idx)
     for bb in gt['bboxes'].detach().cpu().int().tolist():cv2.rectangle(sem,tuple(bb[:2]),tuple(bb[2:]),(0,255,0),2)
@@ -139,7 +139,10 @@ def _pretty_epoch(e, cfg, sums, report, lr, train_seconds, gpu_mem, val_seconds,
     print(f'\n[EPOCH {e+1:03d}/{tc["epochs"]}] LR={lr:.9g} train={train_seconds:.1f}s GPU_mem={gpu_mem:.2f}GiB skipped_steps={skips}',flush=True)
     print('[TRAIN LOCAL] '+_log_fields(sums,('det','total')))
     print('[TRAIN ACRI] '+_log_fields(sums,('proposal','association','range_loss'))+f' proposal_weighted={lc["proposal"]*sums["proposal"]:.5f}')
-    print('[TRAIN ALGA] '+_log_fields(sums,('align','align_corr','align_center','align_size','align_giou','align_query')))
+    print('[TRAIN CANDIDATE] '+_log_fields(sums,('candidate_center','candidate_size','candidate_quality','candidate_uncertainty','candidate_coverage','candidate_margin','candidate_compact','candidate_association')))
+    print('[TRAIN ALGA] '+_log_fields(sums,('align','align_corr','align_p2_corr','align_anchor','align_center','align_size','align_giou','align_query','align_geometry_quality')))
+    print('[TRAIN FUSION] '+_log_fields(sums,('geometry_quality','tir_weight_p3','tir_weight_p4','tir_weight_p5','geometry_feedback')))
+    probes=sums.get('grad_probes',0.);print('[GRAD FEATURE P3] '+_log_fields({key:sums.get(key,0.)/probes if probes>0 else None for key in ('grad_det','grad_align','grad_cos')},('grad_det','grad_align','grad_cos'))+f' probe_fraction={probes:.4f}')
     print(f'[ALIGN WEIGHT] align_weighted={lc["alignment"]*ramp*sums["align"]:.5f} align_ramp={ramp:.5f}')
     print('[TRAIN ROI] '+_log_fields(sums,('positive','tir_valid','gt_assisted'))+f' RGB_size={sums["roi_px"]:.2f}px TIR_size={sums["tir_roi_w"]:.2f}x{sums["tir_roi_h"]:.2f}px')
     if report is None: return
@@ -148,6 +151,11 @@ def _pretty_epoch(e, cfg, sums, report, lr, train_seconds, gpu_mem, val_seconds,
     print(f'[VAL ACRI Top-{k}] '+_log_fields(report,('rgb_top1_coverage','rgb_topk_coverage','tir_prior_coverage'),4)+f' RGB_hit={c.get("rgb_topk","N/A")}/{report.get("total_rgb_gt","N/A")} prior_center_err={_log_num(report.get("prior_center_err_px"),2)}px')
     print('[VAL ROI SIZE] '+f'RGB_mean={_log_num(report.get("mean_rgb_roi_px"),2)}px TIR_mean={_log_num(report.get("mean_tir_roi_w"),2)}x{_log_num(report.get("mean_tir_roi_h"),2)}px '+_log_fields(report,('roi_min_fraction','roi_max_fraction'),4))
     print('[VAL ALGA] '+_log_fields(report,('coarse_iou_conditional','align_iou_conditional','align_iou_top1_all','align_iou_topk_best_all'),4))
+    print('[VAL ROI DIVERSITY] '+_log_fields(report,('rgb_center_distance_px','tir_center_distance_px','rgb_same_center_ratio','tir_same_center_ratio','rgb_duplicate_index_ratio','rgb_pair_iou','tir_pair_iou','tir_association_similarity','tir_square_coverage','tir_square_valid_ratio'),4))
+    print('[VAL ROI DISTRIBUTION] '+_log_fields(report,('roi_near_min_fraction','roi_near_max_fraction','roi_lt480_fraction','roi_480_640_fraction','roi_ge640_fraction'),4))
+    print('[VAL V2 ACRI] '+_log_fields(report,('roi2_exclusive_coverage','top1_center_error_high_px','error_calibration','error_x_calibration','error_y_calibration','quality_rank_accuracy','tir_hypothesis_coverage'),4))
+    print('[VAL V2 ALGA] '+_log_fields(report,('hr_anchor_before_px','hr_anchor_after_px','p2_iou_conditional','geometry_quality_mae'),4))
+    print('[VAL FUSION] '+_log_fields(report,('tir_weight_p3_mean','tir_weight_p4_mean','tir_weight_p5_mean'),4))
     print('[VAL JOINT] '+_log_fields(report,('tir_coverage','joint_coverage','tir_valid_ratio','scale_log_error'),4)+f' joint_hit={c.get("joint_covered","N/A")}/{report.get("valid_pairs","N/A")}')
     print(f'[VAL SUMMARY] images={report["images"]} eligible_rois={report.get("eligible_rois","N/A")} valid_pairs={report.get("valid_pairs","N/A")} RoIs={c.get("roi_count","N/A")} ROIs/img={_log_num(c.get("roi_count")/report["images"] if c.get("roi_count") is not None and report["images"] else None,2)} val_seconds={val_seconds:.1f}',flush=True)
 
@@ -166,8 +174,26 @@ def _best_epoch_from_history(run, best, best_align, last_epoch):
     return ap_epoch,align_epoch
 
 
+def _report_bad_grads(net,rank,e,bi,scale):
+    from collections import Counter
+    groups=Counter();examples=[]
+    for name,p in net.named_parameters():
+        if p.grad is None:continue
+        g=p.grad.detach();bad=~torch.isfinite(g)
+        n=int(bad.sum().item())
+        if n:
+            group='.'.join(name.split('.')[:2]);groups[group]+=1
+            if len(examples)<16:examples.append(f'{name}:{n}/{g.numel()}')
+    print(f'[NONFINITE GRAD] rank={rank} epoch={e+1} batch={bi+1} scale={scale:g} bad_parameter_tensors={sum(groups.values())} groups={dict(groups)} examples={examples}',flush=True)
+    if not groups:print('[NONFINITE GRAD] Individual gradients finite but aggregate norm overflowed.',flush=True)
+
+
 def train_main():
-    p=argparse.ArgumentParser();p.add_argument('--cfg',required=True);p.add_argument('--device');p.add_argument('--resume');p.add_argument('--smoke',action='store_true');args=p.parse_args();cfg=load_cfg(args.cfg);tc=cfg['train'];dev=args.device if args.device is not None else tc['device'];ids=parse_device_ids(dev)
+    p=argparse.ArgumentParser();p.add_argument('--cfg',required=True);p.add_argument('--device');p.add_argument('--resume');p.add_argument('--smoke',action='store_true');p.add_argument('--no-amp',action='store_true',help='FP32 diagnostic; only with --smoke');args=p.parse_args();cfg=load_cfg(args.cfg);tc=cfg['train'];
+    if args.no_amp:
+        if not args.smoke:p.error('--no-amp is for --smoke; set train.amp in YAML for full training')
+        tc['amp']=False
+    dev=args.device if args.device is not None else tc['device'];ids=parse_device_ids(dev)
     world=int(os.environ.get('WORLD_SIZE','1'));rank=int(os.environ.get('RANK','0'));local=int(os.environ.get('LOCAL_RANK','0'))
     if world==1 and len(ids)>1 and not args.smoke:
         env=dict(os.environ);env['CUDA_VISIBLE_DEVICES']=','.join(map(str,ids));argv=[sys.executable,'-m','torch.distributed.run','--standalone',f'--nproc_per_node={len(ids)}','-m','aglp.train','--cfg',args.cfg,'--device',','.join(map(str,ids))]
@@ -181,11 +207,11 @@ def train_main():
         if not args.smoke and (tc['batch']%world or bs<1):raise ValueError('Global batch must be divisible by world size')
         net=AGLP(cfg,pretrained=not bool(args.resume),verbose=rank==0).to(device);opt=torch.optim.SGD(net.parameters(),lr=tc['lr0'],momentum=tc['momentum'],weight_decay=tc['weight_decay'],nesterov=True)
         sched=torch.optim.lr_scheduler.LambdaLR(opt,lambda e:tc['lrf']+(1-tc['lrf'])*(1+math.cos(math.pi*min(e,tc['epochs'])/tc['epochs']))/2)
-        scaler=torch.amp.GradScaler('cuda',enabled=bool(tc['amp'] and device.type=='cuda'),init_scale=tc.get('amp_init_scale',1024.));run=Path(cfg['output']['project'])/cfg['output']['name'];start=0;best=-1.;best_align=-1.
+        scaler=torch.amp.GradScaler('cuda',enabled=bool(tc['amp'] and device.type=='cuda'),init_scale=tc.get('amp_init_scale',32.));run=Path(cfg['output']['project'])/cfg['output']['name'];start=0;best=-1.;best_align=-1.
         if args.resume:
             ck=torch.load(args.resume,map_location='cpu',weights_only=False)
-            if ck['architecture']!=net.architecture:raise ValueError('Wrong architecture')
-            for key in ('model','data','loss','augment'):
+            if ck['architecture']!=net.architecture:raise ValueError('V2 requires V2 checkpoint; restore V1 code to resume V1')
+            for key in ('model','data','loss','augment','gradient'):
                 if ck['config'][key]!=cfg[key]:raise ValueError(f'Resume configuration mismatch: {key}')
             if any(ck['config']['train'][key]!=tc[key] for key in ('batch','accumulate','epochs','lr0','lrf','momentum','weight_decay')):raise ValueError('Resume optimizer configuration mismatch')
             net.load_state_dict(ck['model'],strict=True);opt.load_state_dict(ck['optimizer']);sched.load_state_dict(ck['scheduler']);scaler.load_state_dict(ck['scaler']);start=ck['epoch']+1;best=ck['best'];best_align=ck.get('best_align',-1.)
@@ -205,6 +231,7 @@ def train_main():
         model=DDP(net,device_ids=[device.index],broadcast_buffers=False,find_unused_parameters=True) if world>1 else net
         print(f'[AGLP TRAIN] rank={rank}/{world} device={device} batch/rank={bs} accumulate={acc} epochs={tc["epochs"]} start={start}',flush=True)
         best_epoch,best_align_epoch=_best_epoch_from_history(run,best,best_align,start) if rank==0 and args.resume else (None,None)
+        smoke_clean=0;smoke_positive=False
         for e in range(start,tc['epochs']):
             epoch_lr=float(opt.param_groups[0]['lr']);epoch_start=time.perf_counter()
             if device.type=='cuda':torch.cuda.reset_peak_memory_stats(device)
@@ -212,6 +239,7 @@ def train_main():
             if sampler:sampler.set_epoch(e)
             bar=tqdm(tr,desc=f'AGLP {e+1}/{tc["epochs"]}',disable=rank!=0)
             for bi,batch in enumerate(bar):
+                interval=int(cfg['gradient'].get('monitor_every',0));net.monitor=bool(interval>0 and bi%interval==0 and not args.smoke)
                 batch=preprocess_batch(batch,device);window_start=bi//acc*acc;window=min(acc,len(tr)-window_start);boundary=(bi-window_start+1==window) or args.smoke
                 sync=model.no_sync() if world>1 and not boundary else nullcontext()
                 with sync:
@@ -221,23 +249,42 @@ def train_main():
                     if not bool(valid):raise FloatingPointError(f'Non-finite forward loss at epoch {e+1} batch {bi}: {stats}')
                     scaler.scale(loss/window).backward()
                 if boundary:
-                    scaler.unscale_(opt);norm=torch.nn.utils.clip_grad_norm_(net.parameters(),tc['grad_clip']);good=torch.isfinite(norm).to(torch.int32)
+                    scaler.unscale_(opt)
+                    # Reject non-finite gradients before clipping can overwrite evidence.
+                    local_good=True
+                    try:
+                        norm=torch.nn.utils.clip_grad_norm_(net.parameters(),tc['grad_clip'],error_if_nonfinite=True)
+                    except RuntimeError as exc:
+                        if 'non-finite' not in str(exc).lower():raise
+                        local_good=False
+                        _report_bad_grads(net,rank,e,bi,scaler.get_scale())
+                    good=torch.tensor(int(local_good),device=device,dtype=torch.int32)
                     if world>1:dist.all_reduce(good,op=dist.ReduceOp.MIN)
-                    if bool(good):scaler.step(opt);scaler.update()
+                    if bool(good):
+                        scaler.step(opt);scaler.update()
                     else:
                         skips+=1
-                        if scaler.is_enabled():scaler.update(new_scale=max(scaler.get_scale()/2,1.))
-                        else:raise FloatingPointError('Non-finite gradient with AMP disabled')
+                        if scaler.is_enabled():
+                            prev=scaler.get_scale();next_scale=max(prev/2,1.)
+                            scaler.update(new_scale=next_scale)
+                            print(f'[AMP BACKOFF] rank={rank} epoch={e+1} batch={bi+1} scale={prev:g}->{next_scale:g} local_finite={local_good}; optimizer step skipped',flush=True)
+                        else:raise FloatingPointError('Non-finite gradient with AMP disabled; see [NONFINITE GRAD]')
                     opt.zero_grad(set_to_none=True)
                 for key,val in stats.items():sums[key]=sums.get(key,0.)+float(val.detach())
                 steps+=1
                 if rank==0 and bi%15==0:bar.set_postfix(det=f'{float(stats["det"]):.3f}',proposal=f'{float(stats["proposal"]):.3f}',align=f'{float(stats["align"]):.3f}',roi=f'{float(stats["roi_px"]):.0f}',pos=f'{float(stats["positive"]):.2f}')
                 if args.smoke:
-                    if skips:raise FloatingPointError('Smoke gradient non-finite')
-                    if float(stats['positive'])==0.:
-                        if bi>=9:raise RuntimeError('Smoke found no positive geometry ROI in 10 batches')
-                        continue
-                    print('[SMOKE PASS] full model forward/backward/optimizer step', {key:float(v) for key,v in stats.items()},flush=True);return
+                    # A skipped update is NOT a pass. Permit bounded AMP backoff,
+                    # then require three consecutive actual finite optimizer steps.
+                    if bool(good):
+                        smoke_clean+=1;smoke_positive=smoke_positive or float(stats['positive'])>0.
+                        print(f'[SMOKE STEP] finite_updates={smoke_clean}/3 scale={scaler.get_scale():g} positive={float(stats["positive"]):.3f}',flush=True)
+                    else:smoke_clean=0;smoke_positive=False
+                    if smoke_clean>=3 and smoke_positive:
+                        print('[SMOKE PASS] 3 consecutive finite optimizer steps; positive geometry verified', {key:float(v) for key,v in stats.items()},flush=True);return
+                    if bi>=11 or bi+1==len(tr):
+                        raise FloatingPointError('Smoke failed: no 3 consecutive finite updates with positive geometry; see [NONFINITE GRAD], try --smoke --no-amp')
+                    continue
             if skips and skips>=math.ceil(len(tr)/acc):raise RuntimeError('All optimizer steps skipped')
             sched.step()
             crit=net.detector.criterion
@@ -280,5 +327,5 @@ def val_main():
     loader,_=make_loader(cfg,args.split,args.batch,args.workers);out=Path(args.weights).resolve().parent.parent/'evaluation'/args.split/Path(args.weights).stem;out.mkdir(parents=True,exist_ok=True)
     report=evaluate(net,loader,device,cfg,plots=out/'previews' if args.plots else None,benchmark=True,warmup=args.warmup)
     for key in ('P','R','AP50','AP75','AP5095'):print(f'{key} (%): {100*report[key]:.4f}')
-    print(json.dumps({key:v for key,v in report.items() if key not in ('counts','P','R','AP50','AP75','AP5095')},indent=2));report.update(checkpoint=str(Path(args.weights).resolve()),split=args.split,batch=args.batch,FLOPs_definition='2*MACs for Conv2d and Linear module hooks only; excludes functional grouped correlation, attention matmul, grid_sample and NMS',FPS_definition='Synchronized predict with adaptive ROI, all-scale matching and NMS, excludes preprocessing/data load')
+    print(json.dumps({key:v for key,v in report.items() if key not in ('counts','P','R','AP50','AP75','AP5095')},indent=2));report.update(checkpoint=str(Path(args.weights).resolve()),split=args.split,batch=args.batch,FLOPs_definition='2*MACs for Conv2d and Linear module hooks only; excludes functional grouped correlation, P2 local correlation, attention matmul, grid_sample and NMS',FPS_definition='Synchronized predict with adaptive ROI, all-scale matching and NMS, excludes preprocessing/data load')
     (out/'summary.json').write_text(json.dumps(report,indent=2,allow_nan=False));print('[SAVED]',out)

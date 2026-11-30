@@ -7,11 +7,11 @@ from models.rgbt_model import RGBTDetectionModel
 from engine.evaluator import postprocess_predictions
 from .acri import ACRI
 from .alga import ALGA, flat
-from .geometry import grid, sample, source_mask, high_to_sem, local_labels, pair_gt, box_edges, visible, iou
+from .geometry import grid, sample, source_mask, high_to_sem, local_labels, pair_gt, box_edges, visible, iou, square_context
 
 
 class AGLP(nn.Module):
-    architecture='aglp_acri_alga_v1'
+    architecture='aglp_acri_alga_v2'
     def __init__(self,cfg,pretrained=True,verbose=True):
         super().__init__(); self.cfg=cfg; m=cfg['model']; self.epoch=0; self.nc=1; self.names={0:'UAV'}
         self.detector=RGBTDetectionModel(model_name=m['name'],nc=1,pretrained=pretrained,fusion='add',align_mode='bilinear',names=self.names,verbose=verbose)
@@ -19,39 +19,68 @@ class AGLP(nn.Module):
         self.global_rgb=deepcopy(nn.ModuleList(list(self.detector.model)[:self.detector.backbone_len]))
         self.global_tir=deepcopy(self.detector.tir_backbone)
         # Exact branch: YOLO26m fusion indices [4,6,10], P3 channels 512.
-        if list(self.detector.fusion_indices)!=[4,6,10]: raise ValueError(f'AGLP V1 requires YOLO26m P3/P4/P5, got {self.detector.fusion_indices}')
-        self.p3=4; self.acri=ACRI(m['p3_channels'],m['acri']);self.alga=ALGA(m['p3_channels'],m['alga'])
+        if list(self.detector.fusion_indices)!=[4,6,10]: raise ValueError(f'AGLP V2 requires YOLO26m P3/P4/P5, got {self.detector.fusion_indices}')
+        self.p3=4;self.p2=2; self.acri=ACRI(m['p3_channels'],m['acri']);self.alga=ALGA(m['p3_channels'],m['alga'],m['p2_channels'])
+        self.fusion_gate=nn.ModuleList([nn.Sequential(nn.Linear(4,16),nn.SiLU(),nn.Linear(16,1)) for _ in range(3)])
+        for gate in self.fusion_gate:nn.init.zeros_(gate[-1].weight);nn.init.zeros_(gate[-1].bias)
+        self.monitor=False
         self.num_rois=m['acri']['topk'];self.size=m['local_input']; self.min_visible=m['min_visible']
         for key in ('box','cls','dfl'):setattr(self.detector.args,key,float(cfg['loss'][key]))
         self.detector.args.epochs=int(cfg['train']['epochs'])
-        if verbose: print(f'[AGLP V1] independent global/local backbones; {self.num_rois} adaptive RGB crops; TIR full-image search; local input {self.size}; official pretrained={pretrained}')
+        if verbose: print(f'[AGLP V2] independent global/local backbones; {self.num_rois} adaptive RGB crops; TIR full-image search; local input {self.size}; official pretrained={pretrained}')
     def set_epoch(self,e):self.epoch=e
 
     def encode(self,batch,training):
         b=len(batch['rgb_img']);k=self.num_rois;d=self.detector
-        _,r=d._run_layers(self.global_rgb,batch['rgb_semantic_img']);_,t=d._run_layers(self.global_tir,batch['tir_img']);r=r[self.p3];t=t[self.p3]
+        _,r=d._run_layers(self.global_rgb,batch['rgb_semantic_img']);_,t=d._run_layers(self.global_tir,batch['tir_img']);r=r[self.p3];t2=t[self.p2];t=t[self.p3]
         rm=source_mask(batch,'rgb',r);tm=source_mask(batch,'tir',t)
-        ro,to=self.acri(r,t,rm,tm);p=self.acri.proposals(ro,to,batch,self.epoch,training)
+        with torch.autocast(device_type=r.device.type,enabled=False):
+            ro,to=self.acri(r,t,rm,tm);p=self.acri.proposals(ro,to,batch,self.epoch,training)
         u=grid(self.size,self.size,batch['rgb_img'])[None];o=flat(p['origin']);z=flat(p['extent']);a=flat(p['anchor']);
         # Use a packed grid per original image to avoid materializing K copies of RGB1920.
         rg=(o[:,None,None]+u*z[:,None,None]).reshape(b,k*self.size,self.size,2)
         rgb=sample(batch['rgb_img'],rg).reshape(b,3,k,self.size,self.size).permute(0,2,1,3,4).reshape(b*k,3,self.size,self.size)
         rf=d.forward_rgb_backbone(rgb)
-        g=self.alga(rf[self.p3],t,p,tm)
-        # Detach coordinates only; geometry and proposal losses still have feature gradients.
-        q=(g['center'].detach()[:,None,None]+(u-a[:,None,None])*g['scale'].detach()[:,None,None])
-        tir=sample(batch['tir_img'],q.reshape(b,k*self.size,self.size,2)).reshape(b,3,k,self.size,self.size).permute(0,2,1,3,4).reshape(b*k,3,self.size,self.size)
-        # Exclude original TIR padding and out-of-image pixels (not just letterboxed frame bounds).
-        valid=sample(tm[:,None].float(),q.reshape(b,k*self.size,self.size,2)).reshape(b,k,self.size,self.size).reshape(b*k,1,self.size,self.size).clamp(0,1)
-        tir=tir*valid
-        tf=d.forward_tir_backbone(tir)
-        # Exact Add on all three scales, masks suppress padded TIR feature contributions.
+        gc=self.cfg['gradient'];gamma=gc['align_to_feature'];feedback=gc['det_to_geometry']*min(1.,max(0.,(self.epoch+1-gc['feedback_start'])/max(gc['feedback_ramp'],1))) if training else 0.
+        g=self.alga(grad_scale(rf[self.p3],gamma),grad_scale(t,gamma),p,tm,grad_scale(rf[self.p2],gamma),grad_scale(t2,gamma),source_mask(batch,'tir',t2),feedback)
+        a=g['anchor'].detach()
+        # Only the continuous residual head receives scheduled detection-coordinate feedback.
+        q=(g['det_center'][:,None,None]+(u-a[:,None,None])*g['det_scale'][:,None,None])
+        square=bool(self.cfg['model'].get('tir_square_context',False))
+        def packed_crop(image,coords):
+            return sample(image,coords.reshape(b,k*self.size,self.size,2)).reshape(b,image.shape[1],k,self.size,self.size).permute(0,2,1,3,4).reshape(b*k,image.shape[1],self.size,self.size)
+        # Keep the existing independent sx/sy correspondence. In the new mode,
+        # the TIR backbone receives a real square crop, then its pyramid features
+        # are warped internally to the original RGB-aligned coordinate system.
+        valid=packed_crop(tm[:,None].float(),q).clamp(0,1)
+        if square:
+            m=self.cfg['model'];so,sz=square_context(g['det_center'].reshape(b,k,2),g['det_scale'].reshape(b,k,2),a.reshape(b,k,2),batch['tir_img'].shape[-2:],p['origin']+p['extent']/2,m.get('tir_duplicate_iou',.85),m.get('tir_context_fraction',.20),m.get('tir_min_context_px',12.))
+            so,sz=flat(so),flat(sz)
+            sq=so[:,None,None]+u*sz[:,None,None]
+            square_valid=packed_crop(tm[:,None].float(),sq).clamp(0,1)
+            tir=packed_crop(batch['tir_img'],sq)*square_valid
+            tf=list(d.forward_tir_backbone(tir))
+            for j in d.fusion_indices:
+                fu=grid(*rf[j].shape[-2:],rf[j])[None]
+                fq=g['det_center'][:,None,None]+(fu-a[:,None,None])*g['det_scale'][:,None,None]
+                internal=(fq-so[:,None,None])/sz[:,None,None]
+                tf[j]=sample(tf[j],internal).to(rf[j].dtype)
+        else:
+            so=g['det_center']-a*g['det_scale'];sz=g['det_scale'];square_valid=valid
+            tir=packed_crop(batch['tir_img'],q)*valid
+            tf=d.forward_tir_backbone(tir)
+        # Reliability-conditioned Add with geometric validity mask.
         fused=list(rf)
-        for j in d.fusion_indices:
+        weights=[];quality=g['quality_logit'].detach().sigmoid();fusion_ramp=min(1.,max(0.,(self.epoch+1-5)/15))
+        for i,j in enumerate(d.fusion_indices):
             mask=torch.nn.functional.interpolate(valid,size=rf[j].shape[-2:],mode='area').to(rf[j].dtype)
-            fused[j]=rf[j]+tf[j]*mask
+            # Detached geometry prior; detector learns a bounded feature-dependent residual.
+            summary=torch.stack((rf[j].detach().float().abs().mean((1,2,3)),tf[j].detach().float().abs().mean((1,2,3)),quality,mask.float().mean((1,2,3))),-1)
+            residual=self.fusion_gate[i](summary).float().squeeze(-1).tanh()*.35
+            weight=(1-fusion_ramp)+fusion_ramp*(.1+.9*(quality+residual).clamp(0,1));weights.append(weight)
+            fused[j]=rf[j]+tf[j]*mask*weight[:,None,None,None].to(rf[j].dtype)
         raw=d.forward_head(fused)
-        return raw,dict(p=p,g=g,ro=ro,to=to,rgb=rgb,tir=tir,valid=valid)
+        return raw,dict(p=p,g=g,ro=ro,to=to,rgb=rgb,tir=tir,valid=valid,tir_origin=so,tir_extent=sz,tir_square_valid=square_valid,tir_aligned_features=tf,weights=torch.stack(weights,1),shared=rf[self.p3],feedback=feedback)
 
     def forward(self,batch):
         raw,x=self.encode(batch,True);p,g=x['p'],x['g'];b=len(batch['rgb_img']);k=self.num_rois
@@ -59,12 +88,21 @@ class AGLP(nn.Module):
             r=self.acri.supervise(x['ro'],batch['rgb_semantic_bboxes'],batch['rgb_batch_idx']);t=self.acri.supervise(x['to'],batch['tir_bboxes'],batch['tir_batch_idx']);assoc=self.acri.association_loss(x['ro'],x['to'],batch)
             al,diag=self.alga.supervise(g,p,batch,self.min_visible)
             # Coverage / area regularization acts on non-detached proposal ranges, not detection sampling.
-            l=self.cfg['loss']; proposal=r+t+l['association']*assoc+l['range']*p['range_loss']; align=sum(l[name]*v for name,v in al.items())
+            l=self.cfg['loss']; proposal=r+t+l['association']*assoc+sum(l[name]*v for name,v in p['aux'].items()); align=sum(l[name]*v for name,v in al.items())
         labels=local_labels(batch,p['origin'],p['extent'],self.min_visible);labels.update(rgb_img=x['rgb'],tir_img=x['tir'])
         det,items=self.detector.loss(labels,preds=raw);det=det.sum()/max(b*k,1)
         ramp=min(1.,(self.epoch+1)/max(self.cfg['train']['align_warmup'],1));total=l['det']*det+l['proposal']*proposal+l['alignment']*ramp*align
         stats=dict(total=total.detach(),det=det.detach(),proposal=proposal.detach(),align=align.detach(),association=assoc.detach(),range_loss=p['range_loss'].detach(),**{f'align_{key}':v.detach() for key,v in al.items()})
-        stats.update(roi_px=(p['extent'][...,0]*batch['rgb_img'].shape[-1]).mean().detach(),tir_roi_w=(g['scale'][:,0]*batch['tir_img'].shape[-1]).mean().detach(),tir_roi_h=(g['scale'][:,1]*batch['tir_img'].shape[-2]).mean().detach(),positive=diag['positive'].float().mean().detach(),gt_assisted=p['assisted'].float().mean().detach(),tir_valid=x['valid'].mean().detach())
+        stats.update({(key if key.startswith('candidate_') else f'candidate_{key}'):v.detach() for key,v in p['aux'].items()})
+        stats.update(geometry_quality=g['quality_logit'].detach().sigmoid().mean(),geometry_feedback=det.new_tensor(x['feedback']),**{f'tir_weight_p{j+3}':x['weights'][:,j].detach().mean() for j in range(3)})
+        # Feature gradient probe (not a parameter-gradient measurement). Sparse monitoring only.
+        stats.update(grad_det=det.new_zeros(()),grad_align=det.new_zeros(()),grad_cos=det.new_zeros(()),grad_probes=det.new_zeros(()))
+        if self.monitor:
+            gd=torch.autograd.grad(l['det']*det,x['shared'],retain_graph=True,allow_unused=True)[0];ga=torch.autograd.grad(l['alignment']*ramp*align,x['shared'],retain_graph=True,allow_unused=True)[0]
+            if gd is not None and ga is not None:
+                gd=gd.detach().float().flatten();ga=ga.detach().float().flatten();dn=gd.norm();an=ga.norm();cos=(gd*ga).sum()/(dn*an).clamp_min(1e-12)
+                if bool(torch.isfinite(torch.stack((dn,an,cos))).all()):stats.update(grad_det=dn,grad_align=an,grad_cos=cos,grad_probes=det.new_ones(()))
+        stats.update(roi_px=(p['extent'][...,0]*batch['rgb_img'].shape[-1]).mean().detach(),tir_roi_w=(x['tir_extent'][:,0]*batch['tir_img'].shape[-1]).mean().detach(),tir_roi_h=(x['tir_extent'][:,1]*batch['tir_img'].shape[-2]).mean().detach(),positive=diag['positive'].float().mean().detach(),gt_assisted=p['assisted'].float().mean().detach(),tir_valid=x['valid'].mean().detach())
         return total,stats
 
     @torch.no_grad()
@@ -85,7 +123,7 @@ class AGLP(nn.Module):
 
     @torch.no_grad()
     def diagnostics(self,batch,x):
-        p,g=x['p'],x['g'];b,k=p['origin'].shape[:2];o,z=p['origin'],p['extent'];a=p['anchor'];r,t,ok=pair_gt(batch)
+        p,g=x['p'],x['g'];b,k=p['origin'].shape[:2];o,z=p['origin'],p['extent'];a=g['anchor'].reshape(b,k,2);r,t,ok=pair_gt(batch)
         rr=torch.cat((o,o+z),-1); cov=visible(box_edges(r)[:,None],rr)>=self.min_visible
         # All RGB GT targets (including multi-target) counted separately by coverage.
         counts=dict(rgb_total=0,rgb_top1=0,rgb_topk=0)
@@ -101,5 +139,29 @@ class AGLP(nn.Module):
         prior=p['tir_center']; pe=p['tir_search_extent']; prior_box=torch.cat((prior-pe/2,prior+pe/2),-1); prior_hit=visible(box_edges(t)[:,None],prior_box.clamp(0,1))>=self.min_visible
         prior_err=((prior-t[:,None,:2])*640).norm(dim=-1)
         true_scale=t[:,None,2:]/rwh.clamp_min(1e-6); scale_err=(sc.log()-true_scale.clamp_min(1e-6).log()).abs().mean(-1)
-        counts.update(pair_total=int(ok.sum()),prior_covered=int((prior_hit&ok[:,None]).any(1).sum()),eligible=int(eligible.sum()),align_iou_sum=float((fine*eligible).sum()),coarse_iou_sum=float((co*eligible).sum()),align_top1_sum=float((fine[:,0]*eligible[:,0]).sum()),align_topk_best_sum=float((fine*eligible).amax(1).sum()),tir_covered=int((tcov&ok[:,None]).any(1).sum()),joint_covered=int(joint.any(1).sum()),prior_err_sum=float((prior_err*eligible).sum()),scale_err_sum=float((scale_err*eligible).sum()),roi_count=b*k,roi_px_sum=float((z[...,0]*batch['rgb_img'].shape[-1]).sum()),tir_w_sum=float((sc[...,0]*batch['tir_img'].shape[-1]).sum()),tir_h_sum=float((sc[...,1]*batch['tir_img'].shape[-2]).sum()),tir_valid_sum=float(x['valid'].mean((1,2,3)).sum()),roi_min_count=int((z[...,0]*batch['rgb_img'].shape[-1]<=self.cfg['model']['acri']['min_crop']+.01).sum()),roi_max_count=int((z[...,0]*batch['rgb_img'].shape[-1]>=self.cfg['model']['acri']['max_crop']-.01).sum()))
+        counts.update(pair_total=int(ok.sum()),prior_covered=int((prior_hit&ok[:,None]).any(1).sum()),eligible=int(eligible.sum()),align_iou_sum=float((fine*eligible).sum()),coarse_iou_sum=float((co*eligible).sum()),align_top1_sum=float((fine[:,0]*eligible[:,0]).sum()),align_topk_best_sum=float((fine*eligible).amax(1).sum()),tir_covered=int((tcov&ok[:,None]).any(1).sum()),joint_covered=int(joint.any(1).sum()),prior_err_sum=float((prior_err*eligible).sum()),scale_err_sum=float((scale_err*eligible).sum()),roi_count=b*k,roi_px_sum=float((z[...,0]*batch['rgb_img'].shape[-1]).sum()),tir_w_sum=float((x['tir_extent'][:,0]*batch['tir_img'].shape[-1]).sum()),tir_h_sum=float((x['tir_extent'][:,1]*batch['tir_img'].shape[-2]).sum()),tir_valid_sum=float(x['valid'].mean((1,2,3)).sum()),roi_min_count=int((z[...,0]*batch['rgb_img'].shape[-1]<=self.cfg['model']['acri']['min_crop']+.01).sum()),roi_max_count=int((z[...,0]*batch['rgb_img'].shape[-1]>=self.cfg['model']['acri']['max_crop']-.01).sum()))
+        # Additional validation diagnostics, all GT only after forward.
+        a0=g['anchor0'].reshape(b,k,2);px=z*r.new_tensor([batch['rgb_img'].shape[-1],batch['rgb_img'].shape[-2]])
+        before=((a0-rlocal)*px).norm(dim=-1);after=((a-rlocal)*px).norm(dim=-1)
+        pc=g['p2_center'].reshape(b,k,2);ps=g['p2_scale'].reshape(b,k,2);p2=iou(ref,box_edges(torch.cat((a+(t[:,None,:2]-pc)/ps,t[:,None,2:]/ps),-1)))
+        hc=p['hyp_center'];he=p['hyp_extent'];hb=torch.cat((hc-he/2,hc+he/2),-1);hit=(visible(box_edges(t)[:,None,None],hb.clamp(0,1))>=self.min_visible)
+        de=(p['selected_center']-r[:,None,:2]).abs();cal=(de<=p['selected_error']).all(-1);qt=fine*visible(box_edges(t)[:,None],rect.clamp(0,1))*eligible;qe=(g['quality_logit'].sigmoid().reshape(b,k)-qt).abs()
+        counts.update(anchor_before_sum=float((before*eligible).sum()),anchor_after_sum=float((after*eligible).sum()),p2_iou_sum=float((p2*eligible).sum()),hyp_hit=int((hit&ok[:,None,None]).any((1,2)).sum()),roi2_exclusive=counts['rgb_topk']-counts['rgb_top1'],candidate_center_sum=float((de[:,0]*r.new_tensor([batch['rgb_img'].shape[-1],batch['rgb_img'].shape[-2]])).norm(dim=-1).mul(ok).sum()),error_calibrated=int((cal&eligible).sum()),quality_error_sum=float((qe*ok[:,None]).sum()),quality_count=int(ok.sum())*k,quality_rank_hit=int((((p['selected_quality'][:,0]>=p['selected_quality'][:,1])==(cov[:,0].float()>=cov[:,1].float()))&ok&(cov[:,0]!=cov[:,1])).sum()),quality_rank_count=int((ok&(cov[:,0]!=cov[:,1])).sum()),**{f'weight_p{j+3}_sum':float(x['weights'][:,j].sum()) for j in range(3)})
+        side=z[...,0]*batch['rgb_img'].shape[-1];lo=self.cfg['model']['acri']['min_crop'];hi=self.cfg['model']['acri']['max_crop'];counts.update(roi_near_min=int((side<=lo+16).sum()),roi_near_max=int((side>=hi-16).sum()),roi_lt480=int((side<480).sum()),roi_480_640=int(((side>=480)&(side<640)).sum()),roi_ge640=int((side>=640).sum()),error_x_calibrated=int(((de[...,0]<=p['selected_error'][...,0])&eligible).sum()),error_y_calibrated=int(((de[...,1]<=p['selected_error'][...,1])&eligible).sum()))
+        # New metrics distinguish true square acquisition windows from the
+        # internal aligned footprint (old AlignIoU and joint_coverage unchanged).
+        so=x['tir_origin'].reshape(b,k,2);sz=x['tir_extent'].reshape(b,k,2);tr=torch.cat((so,so+sz),-1)
+        rc=o+z/2;tc=so+sz/2
+        rd=((rc[:,0]-rc[:,1])*r.new_tensor([batch['rgb_img'].shape[-1],batch['rgb_img'].shape[-2]])).norm(dim=-1)
+        td=((tc[:,0]-tc[:,1])*r.new_tensor([batch['tir_img'].shape[-1],batch['tir_img'].shape[-2]])).norm(dim=-1)
+        ri=iou(rr[:,0],rr[:,1]);ti=iou(tr[:,0],tr[:,1]);sqcov=visible(box_edges(t)[:,None],tr.clamp(0,1))>=self.min_visible
+        association= torch.nn.functional.cosine_similarity(p['tir_prob'][:,0].float(),p['tir_prob'][:,1].float(),dim=-1,eps=1e-8)
+        counts.update(roi_pair_count=b,rgb_center_distance_sum=float(rd.sum()),tir_center_distance_sum=float(td.sum()),rgb_same_center_count=int((rd<=1.).sum()),tir_same_center_count=int((td<=1.).sum()),rgb_pair_iou_sum=float(ri.sum()),tir_pair_iou_sum=float(ti.sum()),rgb_duplicate_index_count=int((p['selected_index'][:,0]==p['selected_index'][:,1]).sum()),tir_association_similarity_sum=float(association.sum()),tir_square_covered=int((sqcov&ok[:,None]).any(1).sum()),tir_square_valid_sum=float(x['tir_square_valid'].mean((1,2,3)).sum()))
         return counts
+
+
+def grad_scale(x,gamma):
+    # Apply gradient attenuation in FP32 BEFORE casting back to the backbone
+    # activation dtype in backward; otherwise FP16 may overflow first.
+    x=x.float()
+    return x.detach()+gamma*(x-x.detach())
