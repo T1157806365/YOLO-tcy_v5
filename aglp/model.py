@@ -6,7 +6,10 @@ from torchvision.ops import nms
 from models.rgbt_model import RGBTDetectionModel
 from engine.evaluator import postprocess_predictions
 from .acri import ACRI
+from .acri_refine import diagnostic_counts
+from .postprocess_refine import local_reliability, finish as finish_cross_roi
 from .alga import ALGA, flat
+from .ablation import FixedCandidates, PriorGeometry, IdentityGeometry
 from .geometry import grid, sample, source_mask, high_to_sem, local_labels, pair_gt, box_edges, visible, iou, square_context
 
 
@@ -20,8 +23,19 @@ class AGLP(nn.Module):
         self.global_tir=deepcopy(self.detector.tir_backbone)
         # Exact branch: YOLO26m fusion indices [4,6,10], P3 channels 512.
         if list(self.detector.fusion_indices)!=[4,6,10]: raise ValueError(f'AGLP V2 requires YOLO26m P3/P4/P5, got {self.detector.fusion_indices}')
-        self.p3=4;self.p2=2; self.acri=ACRI(m['p3_channels'],m['acri']);self.alga=ALGA(m['p3_channels'],m['alga'],m['p2_channels'])
-        self.fusion_gate=nn.ModuleList([nn.Sequential(nn.Linear(4,16),nn.SiLU(),nn.Linear(16,1)) for _ in range(3)])
+        self.p3=4;self.p2=2
+        ab=m.get('ablation',{});self.use_acri=ab.get('use_acri',True);self.use_alga=ab.get('use_alga',True);self.use_reliability_fusion=ab.get('use_reliability_fusion',self.use_alga)
+        if not all(isinstance(v,bool) for v in (self.use_acri,self.use_alga,self.use_reliability_fusion)):raise ValueError('ablation switches must be YAML booleans')
+        if self.use_reliability_fusion and not self.use_alga:raise ValueError('reliability fusion requires ALGA')
+        self.acri=ACRI(m['p3_channels'],m['acri']) if self.use_acri else FixedCandidates(m['p3_channels'],m['acri'],ab.get('fixed_roi_size',640))
+        self.no_alga_geometry=ab.get('no_alga_geometry','prior')
+        if self.no_alga_geometry not in ('prior','identity'):raise ValueError('unknown no_alga_geometry')
+        self.strict_no_align=not self.use_alga and self.no_alga_geometry=='identity'
+        if self.strict_no_align and (m.get('tir_square_context',False) or self.use_reliability_fusion):raise ValueError('strict no-align requires direct crops and plain masked Add')
+        self.alga=ALGA(m['p3_channels'],m['alga'],m['p2_channels']) if self.use_alga else (IdentityGeometry() if self.strict_no_align else PriorGeometry())
+        if verbose and self.strict_no_align:print('[STRICT NO ALIGN] same normalized RGB/TIR coordinates; no predicted shift/scale; no square-context expansion or feature warp')
+        if verbose:print(f'[AGLP ABLATION] ACRI={self.use_acri} ALGA={self.use_alga} reliability={self.use_reliability_fusion}')
+        self.fusion_gate=nn.ModuleList([nn.Sequential(nn.Linear(4,16),nn.SiLU(),nn.Linear(16,1)) for _ in range(3)] if self.use_reliability_fusion else [])
         for gate in self.fusion_gate:nn.init.zeros_(gate[-1].weight);nn.init.zeros_(gate[-1].bias)
         self.monitor=False
         self.num_rois=m['acri']['topk'];self.size=m['local_input']; self.min_visible=m['min_visible']
@@ -45,7 +59,7 @@ class AGLP(nn.Module):
         g=self.alga(grad_scale(rf[self.p3],gamma),grad_scale(t,gamma),p,tm,grad_scale(rf[self.p2],gamma),grad_scale(t2,gamma),source_mask(batch,'tir',t2),feedback)
         a=g['anchor'].detach()
         # Only the continuous residual head receives scheduled detection-coordinate feedback.
-        q=(g['det_center'][:,None,None]+(u-a[:,None,None])*g['det_scale'][:,None,None])
+        q=(o[:,None,None]+u*z[:,None,None]) if self.strict_no_align else (g['det_center'][:,None,None]+(u-a[:,None,None])*g['det_scale'][:,None,None])
         square=bool(self.cfg['model'].get('tir_square_context',False))
         def packed_crop(image,coords):
             return sample(image,coords.reshape(b,k*self.size,self.size,2)).reshape(b,image.shape[1],k,self.size,self.size).permute(0,2,1,3,4).reshape(b*k,image.shape[1],self.size,self.size)
@@ -76,8 +90,12 @@ class AGLP(nn.Module):
             mask=torch.nn.functional.interpolate(valid,size=rf[j].shape[-2:],mode='area').to(rf[j].dtype)
             # Detached geometry prior; detector learns a bounded feature-dependent residual.
             summary=torch.stack((rf[j].detach().float().abs().mean((1,2,3)),tf[j].detach().float().abs().mean((1,2,3)),quality,mask.float().mean((1,2,3))),-1)
-            residual=self.fusion_gate[i](summary).float().squeeze(-1).tanh()*.35
-            weight=(1-fusion_ramp)+fusion_ramp*(.1+.9*(quality+residual).clamp(0,1));weights.append(weight)
+            if self.use_reliability_fusion:
+                residual=self.fusion_gate[i](summary).float().squeeze(-1).tanh()*.35
+                weight=(1-fusion_ramp)+fusion_ramp*(.1+.9*(quality+residual).clamp(0,1))
+            else:
+                weight=quality.new_ones(quality.shape)
+            weights.append(weight)
             fused[j]=rf[j]+tf[j]*mask*weight[:,None,None,None].to(rf[j].dtype)
         raw=d.forward_head(fused)
         return raw,dict(p=p,g=g,ro=ro,to=to,rgb=rgb,tir=tir,valid=valid,tir_origin=so,tir_extent=sz,tir_square_valid=square_valid,tir_aligned_features=tf,weights=torch.stack(weights,1),shared=rf[self.p3],feedback=feedback)
@@ -97,7 +115,7 @@ class AGLP(nn.Module):
         stats.update(geometry_quality=g['quality_logit'].detach().sigmoid().mean(),geometry_feedback=det.new_tensor(x['feedback']),**{f'tir_weight_p{j+3}':x['weights'][:,j].detach().mean() for j in range(3)})
         # Feature gradient probe (not a parameter-gradient measurement). Sparse monitoring only.
         stats.update(grad_det=det.new_zeros(()),grad_align=det.new_zeros(()),grad_cos=det.new_zeros(()),grad_probes=det.new_zeros(()))
-        if self.monitor:
+        if self.monitor and self.use_alga:
             gd=torch.autograd.grad(l['det']*det,x['shared'],retain_graph=True,allow_unused=True)[0];ga=torch.autograd.grad(l['alignment']*ramp*align,x['shared'],retain_graph=True,allow_unused=True)[0]
             if gd is not None and ga is not None:
                 gd=gd.detach().float().flatten();ga=ga.detach().float().flatten();dn=gd.norm();an=ga.norm();cos=(gd*ga).sum()/(dn*an).clamp_min(1e-12)
@@ -111,14 +129,21 @@ class AGLP(nn.Module):
         det=postprocess_predictions(raw,self.detector,ev['conf'],ev['iou'],ev['max_det']);hs,ws=batch['rgb_semantic_img'].shape[-2:]
         out=[]
         for i in range(len(batch['rgb_img'])):
-            boxes=[];scores=[];classes=[]
+            boxes=[];scores=[];classes=[];rq_quality=[];rq_ids=[]
             for j in range(k):
                 r=det[i*k+j];bb=r['bboxes'].float().reshape(-1,2,2)/s
+                if ev.get('cross_roi_mode','native')!='native':
+                    reliability=local_reliability(bb,p['selected_quality'][i,j],ev)
                 bb=bb*p['extent'][i,j]+p['origin'][i,j];bb=high_to_sem(batch,bb,i).clamp(0,1)*bb.new_tensor([ws,hs]);bb=bb.reshape(-1,4);ok=(bb[:,2:]>bb[:,:2]).all(1)
                 boxes.append(bb[ok]);scores.append(r['conf'][ok].float());classes.append(r['cls'][ok].float())
+                if ev.get('cross_roi_mode','native')!='native':
+                    rq_quality.append(reliability[ok]);rq_ids.append(torch.full_like(r['cls'][ok],j,dtype=torch.long))
             boxes=torch.cat(boxes);scores=torch.cat(scores);classes=torch.cat(classes)
-            keep=nms(boxes,scores,ev['crop_nms_iou'])[:ev['max_det']]
-            out.append(dict(bboxes=boxes[keep],conf=scores[keep],cls=classes[keep]))
+            if ev.get('cross_roi_mode','native')=='native':
+                keep=nms(boxes,scores,ev['crop_nms_iou'])[:ev['max_det']]
+                out.append(dict(bboxes=boxes[keep],conf=scores[keep],cls=classes[keep]))
+            else:
+                out.append(finish_cross_roi(boxes,scores,classes,torch.cat(rq_quality).reshape(-1),torch.cat(rq_ids).reshape(-1),ev))
         return out,x
 
     @torch.no_grad()
@@ -157,6 +182,7 @@ class AGLP(nn.Module):
         ri=iou(rr[:,0],rr[:,1]);ti=iou(tr[:,0],tr[:,1]);sqcov=visible(box_edges(t)[:,None],tr.clamp(0,1))>=self.min_visible
         association= torch.nn.functional.cosine_similarity(p['tir_prob'][:,0].float(),p['tir_prob'][:,1].float(),dim=-1,eps=1e-8)
         counts.update(roi_pair_count=b,rgb_center_distance_sum=float(rd.sum()),tir_center_distance_sum=float(td.sum()),rgb_same_center_count=int((rd<=1.).sum()),tir_same_center_count=int((td<=1.).sum()),rgb_pair_iou_sum=float(ri.sum()),tir_pair_iou_sum=float(ti.sum()),rgb_duplicate_index_count=int((p['selected_index'][:,0]==p['selected_index'][:,1]).sum()),tir_association_similarity_sum=float(association.sum()),tir_square_covered=int((sqcov&ok[:,None]).any(1).sum()),tir_square_valid_sum=float(x['tir_square_valid'].mean((1,2,3)).sum()))
+        counts.update(diagnostic_counts(p,batch,self.min_visible,self.size))
         return counts
 
 

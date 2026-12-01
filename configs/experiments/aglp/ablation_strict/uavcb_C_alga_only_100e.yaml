@@ -3,16 +3,16 @@ traincc: |
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
   mkdir -p logs pid
   nohup python -u train_aglp.py \
-    --cfg configs/experiments/aglp/uavcb_aglp_v1_100e.yaml \
-    > logs/UAVCB_AGLP_V1_100e.log 2>&1 &
-  echo $! > pid/UAVCB_AGLP_V1_100e.pid
-  tail -f logs/UAVCB_AGLP_V1_100e.log
+    --cfg configs/experiments/aglp/ablation_strict/uavcb_C_alga_only_100e.yaml \
+    > logs/UAVCB_AB_Strict_C_ALGA_Only_100e.log 2>&1 &
+  echo $! > pid/UAVCB_AB_Strict_C_ALGA_Only_100e.pid
+  tail -f logs/UAVCB_AB_Strict_C_ALGA_Only_100e.log
 
   conda activate tcy
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
   python -u val_aglp.py \
-    --cfg configs/experiments/aglp/uavcb_aglp_v1_100e.yaml \
-    --weights runs/aglp/yolo26m_UAVCB_AGLP_V1_100e_seed0/weights/best.pt \
+    --cfg configs/experiments/aglp/ablation/uavcb_C_alga_only_100e.yaml \
+    --weights runs/aglp/yolo26m_UAVCB_AGLP_V2_Ablation_C_alga_only_100e_seed0/weights/best.pt \
     --split test \
     --device 0 \
     --batch 4 \
@@ -20,7 +20,7 @@ traincc: |
     --warmup 3 \
     --plots
 model:
-  variant: aglp_acri_alga_v1
+  variant: aglp_acri_alga_v2
   name: yolo26m
   nc: 1
   p3_channels: 512
@@ -37,18 +37,22 @@ model:
     context: 4.0
     uncertainty_margin: 2.0
     margin_px: 48.0
-    diverse_iou: 0.4
     assist_prob: 0.8
     assist_epochs: 30
+    candidate_pool: 32
+    range_softness: 48.0
+    recovery_expand: 1.6
+    complement_weight: 1.0
+    positive_radius: 0.1
+    hypotheses: 3
+    peak_radius: 2
+    center_diversity: true
+    center_sep_px: 48.0
+    center_sep_fraction: 0.12
+    center_diversity_weight: 0.15
   alga:
     channels: 32
-    multipliers:
-    - 0.5
-    - 0.75
-    - 1.0
-    - 1.5
-    - 2.0
-    kernel_radius: 3
+    kernel_radius: 7
     local_radius: 2
     temperature: 0.1
     prior_weight: 0.35
@@ -57,6 +61,33 @@ model:
     max_log_scale: 0.5
     target_sigma: 1.5
     scale_sigma: 0.35
+    scale_x:
+    - 0.67
+    - 1.0
+    - 1.5
+    scale_y:
+    - 0.67
+    - 1.0
+    - 1.5
+    hypotheses: 5
+    p2_channels: 16
+    p2_radius: 4
+    p2_weight: 0.5
+    anchor_sigma: 0.1
+    anchor_radius: 0.25
+    quality_temperature: 0.15
+    use_fft: true
+    p2_kernel_radius: 3
+  p2_channels: 256
+  tir_square_context: true
+  tir_duplicate_iou: 0.85
+  tir_context_fraction: 0.2
+  tir_min_context_px: 12.0
+  ablation:
+    use_acri: false
+    use_alga: true
+    use_reliability_fusion: true
+    fixed_roi_size: 640
 data:
   rgb: configs/datasets/UAV-CB-RGB.yaml
   tir: configs/datasets/UAV-CB-TIR.yaml
@@ -82,7 +113,7 @@ train:
   grad_clip: 10.0
   align_warmup: 10
   val_interval: 1
-  amp_init_scale: 1024.0
+  amp_init_scale: 32.0
 augment:
   fliplr: 0.5
   flipud: 0.0
@@ -106,13 +137,22 @@ loss:
   det: 1.0
   proposal: 0.5
   alignment: 0.3
-  association: 0.25
+  association: 0.0
   corr: 1.0
   center: 0.5
   size: 0.5
   giou: 1.0
   query: 0.25
-  range: 0.25
+  candidate_center: 0.0
+  candidate_size: 0.0
+  candidate_quality: 0.0
+  uncertainty: 0.0
+  coverage: 0.0
+  margin: 0.0
+  compact: 0.0
+  p2_corr: 0.5
+  anchor: 0.5
+  geometry_quality: 0.5
 eval:
   conf: 0.001
   iou: 0.7
@@ -121,4 +161,10 @@ eval:
   preview_num: 8
 output:
   project: runs/aglp
-  name: yolo26m_UAVCB_AGLP_V1_100e_seed0
+  name: yolo26m_UAVCB_AGLP_V2_Ablation_C_alga_only_100e_seed0
+gradient:
+  align_to_feature: 0.1
+  det_to_geometry: 0.01
+  feedback_start: 20
+  feedback_ramp: 20
+  monitor_every: 20

@@ -4,17 +4,17 @@ traincc: |
   mkdir -p logs pid
   nohup python -u train_aglp.py \
     --cfg configs/experiments/aglp/uavcb_aglp_v2_square_diverse_fft_D_100e.yaml \
-    > logs/UAVCB_AGLP_V2_FFT_D_100e.log 2>&1 &
-  echo $! > pid/UAVCB_AGLP_V2_FFT_D_100e.pid
-  tail -f logs/UAVCB_AGLP_V2_FFT_D_100e.log
+    > logs/UAVCB_AGLP_V2_FFT_D_100e_0.log 2>&1 &
+  echo $! > pid/UAVCB_AGLP_V2_FFT_D_100e_0.pid
+  tail -f logs/UAVCB_AGLP_V2_FFT_D_100e_0.log
 
   conda activate tcy
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
   python -u val_aglp.py \
     --cfg configs/experiments/aglp/uavcb_aglp_v2_square_diverse_fft_D_100e.yaml \
-    --weights runs/aglp/yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_100e_seed0/weights/best.pt \
+    --weights runs/aglp/yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_100e_seed0_0/weights/best.pt \
     --split test \
-    --device 6 \
+    --device 0 \
     --batch 4 \
     --workers 4 \
     --warmup 3 \
@@ -22,13 +22,16 @@ traincc: |
 
   conda activate tcy
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
-  python -u visualize_aglp_v2_square.py \
+  python -u visualize_aglp_formula_walkthrough.py \
+    --cfg configs/experiments/aglp/uavcb_aglp_v2_square_diverse_fft_D_100e.yaml \
     --weights runs/aglp/yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_100e_seed0/weights/best.pt \
     --split test \
-    --device 6 \
-    --indices 0 100 200 300 400 500 600 \
+    --device 0 \
+    --indices 0 50 100 200 300 400 500 600 \
+    --canvas 800 \
     --conf 0.25 \
-    --canvas 960
+    --save-arrays \
+    --output runs/aglp/yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_100e_seed0/visualize_AGLP_FFT_D_UAVCB
 model:
   variant: aglp_acri_alga_v2
   name: yolo26m
@@ -101,7 +104,7 @@ data:
   tir_imgsz: 640
   pair_mode: relative
 train:
-  device: 5,6
+  device: 0,4
   batch: 16
   accumulate: 2
   val_batch: 2
@@ -166,7 +169,7 @@ eval:
   preview_num: 8
 output:
   project: runs/aglp
-  name: yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_100e_seed0
+  name: yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_100e_seed0_0
 gradient:
   align_to_feature: 0.1
   det_to_geometry: 0.01

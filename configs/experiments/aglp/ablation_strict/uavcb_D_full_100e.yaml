@@ -1,3 +1,11 @@
+traincc: "conda activate tcy\ncd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5\n\
+  mkdir -p logs pid\nnohup python -u train_aglp.py \\\n  --cfg configs/experiments/aglp/ablation/uavcb_D_full_100e.yaml\
+  \ \\\n  > logs/UAVCB_AB_D_Full_100e.log 2>&1 &\necho $! > pid/UAVCB_AB_D_Full_100e.pid\n\
+  tail -f logs/UAVCB_AB_D_Full_100e.log\n\nconda activate tcy\ncd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5\n\
+  python -u val_aglp.py \\\n  --cfg configs/experiments/aglp/ablation/uavcb_D_full_100e.yaml\
+  \ \\\n  --weights runs/aglp/yolo26m_UAVCB_AGLP_V2_Ablation_D_full_100e_seed0/weights/best.pt\
+  \ \\\n  --split test \\\n  --device 4 \\\n  --batch 4 \\\n  --workers 4 \\\n  --warmup\
+  \ 3 \\\n  --plots\n"
 model:
   variant: aglp_acri_alga_v2
   name: yolo26m
@@ -25,9 +33,13 @@ model:
     positive_radius: 0.1
     hypotheses: 3
     peak_radius: 2
+    center_diversity: true
+    center_sep_px: 48.0
+    center_sep_fraction: 0.12
+    center_diversity_weight: 0.15
   alga:
     channels: 32
-    kernel_radius: 3
+    kernel_radius: 7
     local_radius: 2
     temperature: 0.1
     prior_weight: 0.35
@@ -44,17 +56,28 @@ model:
     - 0.67
     - 1.0
     - 1.5
-    hypotheses: 3
+    hypotheses: 5
     p2_channels: 16
-    p2_radius: 2
+    p2_radius: 4
     p2_weight: 0.5
     anchor_sigma: 0.1
     anchor_radius: 0.25
     quality_temperature: 0.15
+    use_fft: true
+    p2_kernel_radius: 3
   p2_channels: 256
+  tir_square_context: true
+  tir_duplicate_iou: 0.85
+  tir_context_fraction: 0.2
+  tir_min_context_px: 12.0
+  ablation:
+    use_acri: true
+    use_alga: true
+    use_reliability_fusion: true
+    fixed_roi_size: 640
 data:
-  rgb: configs/datasets/Anti-UAV-RGB.yaml
-  tir: configs/datasets/Anti-UAV-TIR.yaml
+  rgb: configs/datasets/UAV-CB-RGB.yaml
+  tir: configs/datasets/UAV-CB-TIR.yaml
   rgb_imgsz: 1920
   rgb_semantic_imgsz: 640
   tir_imgsz: 640
@@ -125,7 +148,7 @@ eval:
   preview_num: 8
 output:
   project: runs/aglp
-  name: yolo26m_ANTIUAV_AGLP_V2_100e_seed0
+  name: yolo26m_UAVCB_AGLP_V2_Ablation_D_full_100e_seed0
 gradient:
   align_to_feature: 0.1
   det_to_geometry: 0.01

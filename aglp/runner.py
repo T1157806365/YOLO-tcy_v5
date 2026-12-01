@@ -16,6 +16,7 @@ from datasets.rsdt_dataset import build_rsdt_dataset
 from engine.runtime import load_config, set_seed, parse_device_ids, select_device, preprocess_batch, autocast_context, make_grad_scaler, synchronize
 from engine.evaluator import prepare_semantic_ground_truth, process_single_image, tensor_to_bgr
 from .model import AGLP
+from .acri_refine import summarize_counts as summarize_rq
 
 
 def load_cfg(path):
@@ -115,6 +116,13 @@ def evaluate(net,loader,device,cfg,rank=0,world=1,plots=None,benchmark=False,war
     for rec in records:metric.update_stats(rec)
     metric.process(plot=False);p,r,a50,ap=map(float,metric.mean_results())
     out=dict(P=p,R=r,AP50=a50,AP75=float(metric.box.map75),AP5095=ap,images=seen,**summarize(counts),counts=counts)
+    out.update(summarize_rq(counts))
+    # Undefined module-specific diagnostic metrics are N/A, not fabricated zeros.
+    ab=cfg['model'].get('ablation',{})
+    if not ab.get('use_acri',True):
+        for key in ('error_calibration','error_x_calibration','error_y_calibration','quality_rank_accuracy','tir_association_similarity','tir_hypothesis_coverage'):out[key]=None
+    if not ab.get('use_alga',True):
+        for key in ('coarse_iou_conditional','p2_iou_conditional','geometry_quality_mae','hr_anchor_before_px','hr_anchor_after_px'):out[key]=None
     if benchmark:out.update(params_M=sum(p.numel() for p in net.parameters())/1e6,FLOPs_G_conv_linear=ops/seen/1e9,FPS=seen/max(seconds,1e-8),seconds=seconds)
     return out
 
@@ -140,6 +148,8 @@ def _pretty_epoch(e, cfg, sums, report, lr, train_seconds, gpu_mem, val_seconds,
     print('[TRAIN LOCAL] '+_log_fields(sums,('det','total')))
     print('[TRAIN ACRI] '+_log_fields(sums,('proposal','association','range_loss'))+f' proposal_weighted={lc["proposal"]*sums["proposal"]:.5f}')
     print('[TRAIN CANDIDATE] '+_log_fields(sums,('candidate_center','candidate_size','candidate_quality','candidate_uncertainty','candidate_coverage','candidate_margin','candidate_compact','candidate_association')))
+    if cfg['model']['acri'].get('refine',{}).get('enabled',False):
+        print('[TRAIN ACRI RQ] '+_log_fields(sums,('candidate_feedback','candidate_dense_center','candidate_dense_quality')))
     print('[TRAIN ALGA] '+_log_fields(sums,('align','align_corr','align_p2_corr','align_anchor','align_center','align_size','align_giou','align_query','align_geometry_quality')))
     print('[TRAIN FUSION] '+_log_fields(sums,('geometry_quality','tir_weight_p3','tir_weight_p4','tir_weight_p5','geometry_feedback')))
     probes=sums.get('grad_probes',0.);print('[GRAD FEATURE P3] '+_log_fields({key:sums.get(key,0.)/probes if probes>0 else None for key in ('grad_det','grad_align','grad_cos')},('grad_det','grad_align','grad_cos'))+f' probe_fraction={probes:.4f}')
@@ -154,6 +164,8 @@ def _pretty_epoch(e, cfg, sums, report, lr, train_seconds, gpu_mem, val_seconds,
     print('[VAL ROI DIVERSITY] '+_log_fields(report,('rgb_center_distance_px','tir_center_distance_px','rgb_same_center_ratio','tir_same_center_ratio','rgb_duplicate_index_ratio','rgb_pair_iou','tir_pair_iou','tir_association_similarity','tir_square_coverage','tir_square_valid_ratio'),4))
     print('[VAL ROI DISTRIBUTION] '+_log_fields(report,('roi_near_min_fraction','roi_near_max_fraction','roi_lt480_fraction','roi_480_640_fraction','roi_ge640_fraction'),4))
     print('[VAL V2 ACRI] '+_log_fields(report,('roi2_exclusive_coverage','top1_center_error_high_px','error_calibration','error_x_calibration','error_y_calibration','quality_rank_accuracy','tir_hypothesis_coverage'),4))
+    if 'rq_raw_top1_coverage' in report:
+        print('[VAL ACRI RQ] '+_log_fields(report,('rq_raw_top1_coverage','rq_feedback_top1_coverage','rq_raw_pool_oracle_coverage','rq_pool_oracle_coverage','rq_raw_top1_center_px','rq_feedback_top1_center_px','rq_pool_oracle_center_px','rq_top1_changed_ratio','rq_roi2_fallback_ratio','rq_roi2_relative_score','rq_feedback_strength','rq_local_short_mean_px','rq_small_local_short_mean_px'),4))
     print('[VAL V2 ALGA] '+_log_fields(report,('hr_anchor_before_px','hr_anchor_after_px','p2_iou_conditional','geometry_quality_mae'),4))
     print('[VAL FUSION] '+_log_fields(report,('tir_weight_p3_mean','tir_weight_p4_mean','tir_weight_p5_mean'),4))
     print('[VAL JOINT] '+_log_fields(report,('tir_coverage','joint_coverage','tir_valid_ratio','scale_log_error'),4)+f' joint_hit={c.get("joint_covered","N/A")}/{report.get("valid_pairs","N/A")}')
@@ -318,13 +330,34 @@ def train_main():
 
 
 def val_main():
-    p=argparse.ArgumentParser();p.add_argument('--cfg',required=True);p.add_argument('--weights',required=True);p.add_argument('--split',choices=['val','test'],default='test');p.add_argument('--device',default='0');p.add_argument('--batch',type=int,default=4);p.add_argument('--workers',type=int,default=4);p.add_argument('--warmup',type=int,default=3);p.add_argument('--plots',action='store_true');args=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--cfg',required=True);p.add_argument('--weights',required=True);p.add_argument('--split',choices=['val','test'],default='test');p.add_argument('--device',default='0');p.add_argument('--batch',type=int,default=4);p.add_argument('--workers',type=int,default=4);p.add_argument('--warmup',type=int,default=3);p.add_argument('--plots',action='store_true');p.add_argument('--allow-cross-dataset',action='store_true');args=p.parse_args()
     cfg=load_cfg(args.cfg);ck=torch.load(args.weights,map_location='cpu',weights_only=False)
     if ck['architecture']!=AGLP.architecture:raise ValueError('Not AGLP checkpoint')
-    for key in ('model','data'):
-        if ck['config'][key]!=cfg[key]:raise ValueError(f'Checkpoint/config mismatch: {key}')
+    if ck['config']['model'] != cfg['model']:
+        raise ValueError('Checkpoint/config mismatch: model')
+
+    if ck['config']['data'] != cfg['data']:
+        if not args.allow_cross_dataset:
+            raise ValueError('Checkpoint/config mismatch: data')
+
+        old = ck['config']['data']
+        new = cfg['data']
+
+        changed = {
+            k for k in old.keys() | new.keys()
+            if old.get(k) != new.get(k)
+        }
+
+        if not changed <= {'rgb', 'tir'}:
+            raise ValueError(f'Unsupported cross-dataset changes: {changed}')
+
+        print('[CROSS DATASET]', old['rgb'], '->', new['rgb'], flush=True)
+        print('[CROSS DATASET]', old['tir'], '->', new['tir'], flush=True)
     device=select_device(args.device);net=AGLP(cfg,pretrained=False).to(device);net.load_state_dict(ck['model'],strict=True);net.eval();net.set_epoch(ck['epoch']);print('[AGLP STRICT LOADED]',args.weights,'epoch',ck['epoch']+1,flush=True)
-    loader,_=make_loader(cfg,args.split,args.batch,args.workers);out=Path(args.weights).resolve().parent.parent/'evaluation'/args.split/Path(args.weights).stem;out.mkdir(parents=True,exist_ok=True)
+    loader,_=make_loader(cfg,args.split,args.batch,args.workers);out=Path(args.weights).resolve().parent.parent/'evaluation'/args.split/Path(args.weights).stem
+    if args.allow_cross_dataset:
+        out = out / ('cross_dataset_' + Path(args.cfg).stem)
+    out.mkdir(parents=True,exist_ok=True)
     report=evaluate(net,loader,device,cfg,plots=out/'previews' if args.plots else None,benchmark=True,warmup=args.warmup)
     for key in ('P','R','AP50','AP75','AP5095'):print(f'{key} (%): {100*report[key]:.4f}')
     print(json.dumps({key:v for key,v in report.items() if key not in ('counts','P','R','AP50','AP75','AP5095')},indent=2));report.update(checkpoint=str(Path(args.weights).resolve()),split=args.split,batch=args.batch,FLOPs_definition='2*MACs for Conv2d and Linear module hooks only; excludes functional grouped correlation, P2 local correlation, attention matmul, grid_sample and NMS',FPS_definition='Synchronized predict with adaptive ROI, all-scale matching and NMS, excludes preprocessing/data load')

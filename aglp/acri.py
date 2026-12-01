@@ -6,6 +6,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from .geometry import grid, points, box_edges, iou, visible, sem_to_high
+from .acri_refine import response_feedback, refine_losses, choose_second
 
 
 def gather(x,idx):
@@ -113,7 +114,20 @@ class ACRI(nn.Module):
         L=lo+temp*(F.softplus((raw-lo)/temp)-F.softplus((raw-hi)/temp))
         # Candidate pool includes peaks even before quality becomes calibrated.
         score=(r['logit'].sigmoid()*r['quality'].sigmoid()).masked_fill(~r['valid'],-1)
+        # ACRI-RQ: keep legacy path identical when disabled.
+        rq=cfg.get('refine',{});rq_on=bool(rq.get('enabled',False));rq_info=None
+        raw_score=score
+        if rq_on:
+            evidence,feedback_info=response_feedback(r,t,rq)
+            score=(raw_score*(1+float(rq['feedback_alpha'])*evidence)).masked_fill(~r['valid'],-1)
         n_pool=min(cfg['candidate_pool'],n);ids=score.topk(n_pool,1).indices
+        if rq_on:
+            # Record actual pre-selection pool (not GT-selected regions).
+            raw_ids=raw_score.topk(n_pool,1).indices
+            audit_ids=torch.cat((raw_ids[:,:1],ids[:,:1],raw_ids,ids),1)
+            audit_c=gather(c,audit_ids).detach();audit_z=L.gather(1,audit_ids).detach()[...,None]/dims
+            audit_o=torch.minimum((audit_c-audit_z/2).clamp_min(0),1-audit_z)
+            rq_info=dict(pool_size=n_pool,centers=audit_c,origins=audit_o,extents=audit_z,valid=r['valid'].gather(1,audit_ids).detach(),changed=(audit_ids[:,0]!=audit_ids[:,1]),strength=feedback_info['strength'].flatten().detach())
         # Distinct candidate indices and physical crop centers. Expand the pool
         # outside the first response cluster instead of choosing its enlarged copy.
         diverse=bool(cfg.get('center_diversity',False));j1=ids[:,0]
@@ -130,6 +144,10 @@ class ACRI(nn.Module):
         # Marginal probability mass on a compact pool of response positions; no hard overlap veto.
         mass_ids=r['logit'].masked_fill(~r['valid'],-1e4).topk(min(128,n),1).indices
         mass_c=gather(c,mass_ids).detach();mass=r['logit'].gather(1,mass_ids).detach().softmax(-1)
+        if rq_on:
+            mass_logits=r['logit']+torch.log1p(float(rq['feedback_alpha'])*evidence.detach())
+            mass_ids=mass_logits.masked_fill(~r['valid'],-1e4).topk(min(128,n),1).indices
+            mass_c=gather(c,mass_ids).detach();mass=mass_logits.gather(1,mass_ids).detach().softmax(-1)
         inside=((mass_c[:,None]>=orig.detach()[:,:,None])&(mass_c[:,None]<= (orig+ext).detach()[:,:,None])).all(-1)
         extra=(inside&~inside[:,0:1]).float().mul(mass[:,None]).sum(-1)
         # Keep the second ROI useful even if all mass is already in ROI1.
@@ -151,7 +169,12 @@ class ACRI(nn.Module):
             # Degenerate response maps may have no distinct center at all.
             # Report this fallback instead of inventing a background target.
             alt=torch.where(allowed.any(1,keepdim=True),alt.masked_fill(~allowed,-1e4),alt)
-        j2=alt.argmax(1);sel=torch.stack((torch.zeros_like(j2),j2),1)
+        j2=alt.argmax(1)
+        if rq_on:
+            if not diverse:raise ValueError('ACRI-RQ requires center_diversity')
+            j2,fallback,ratio=choose_second(base_s,ids,valid_pool,distinct,allowed,extra,cd,sep,n_pool,rq)
+            rq_info.update(fallback=fallback.detach(),ratio=ratio.detach())
+        sel=torch.stack((torch.zeros_like(j2),j2),1)
         chosen=ids.gather(1,sel%n_pool);o=gather(orig,sel);z=gather(ext,sel);cc=gather(c,chosen);wp=gather(wh,chosen)
         # Real selected and hard candidates supervised before any GT replacement.
         losses={key:[] for key in ('candidate_center','candidate_size','candidate_quality','uncertainty','coverage','margin','compact','association')}
@@ -181,6 +204,8 @@ class ACRI(nn.Module):
                     losses['candidate_quality'].append(F.binary_cross_entropy_with_logits(qlog,qtar.detach()))
         zero=(r['quality'].sum()+t['quality'].sum()+L.sum())*0
         aux={key:torch.stack(v).mean() if v else zero for key,v in losses.items()}
+        if rq_on and training:
+            aux.update(refine_losses(r,t,batch,c,wh,L,dims,raw_score,score,feedback_info,rq))
         o,z,cc,wp=[x.detach().clone() for x in (o,z,cc,wp)];desc=gather(r['desc'],chosen).detach().clone();assisted=torch.zeros_like(chosen,dtype=torch.bool)
         prob=cfg['assist_prob']*max(0.,1-epoch/max(cfg['assist_epochs'],1)) if training else 0.
         if prob>0:
@@ -201,7 +226,7 @@ class ACRI(nn.Module):
         spread=(cfg['context']*hw+2*cfg['uncertainty_margin']*he).clamp(.02,1.);tc=hc[:,:,0];tw=hw[:,:,0];ts=he[:,:,0];scales=(z[:,:,None]*hw/wp[:,:,None].clamp_min(1e-5)).clamp(.025,1.5)
         conf=t['logit'].detach().sigmoid().amax(-1)[:,None,None];prior=(conf*scales[:,:,0]+(1-conf)*z).clamp(.025,1.2)
         prob=match.softmax(-1)
-        return dict(origin=o,extent=z,anchor=anchor,prior=prior,tir_prob=prob,tir_center=tc,tir_sigma=ts,tir_search_extent=spread[:,:,0],tir_target_wh=tw,assisted=assisted,score=score.gather(1,chosen),pred_extent=z,aux=aux,range_loss=aux['coverage']+aux['margin'],hyp_center=hc,hyp_extent=spread,hyp_scale=scales,hyp_prob=hp,selected_center=cc,selected_index=chosen.detach(),selected_error=gather(err,chosen).detach(),selected_quality=r['quality'].sigmoid().gather(1,chosen).detach())
+        return dict(**({'rq_info':rq_info} if rq_on else {}),origin=o,extent=z,anchor=anchor,prior=prior,tir_prob=prob,tir_center=tc,tir_sigma=ts,tir_search_extent=spread[:,:,0],tir_target_wh=tw,assisted=assisted,score=score.gather(1,chosen),pred_extent=z,aux=aux,range_loss=aux['coverage']+aux['margin'],hyp_center=hc,hyp_extent=spread,hyp_scale=scales,hyp_prob=hp,selected_center=cc,selected_index=chosen.detach(),selected_error=gather(err,chosen).detach(),selected_quality=r['quality'].sigmoid().gather(1,chosen).detach())
 
 
 def pinball(residual,prediction,tau=.9):

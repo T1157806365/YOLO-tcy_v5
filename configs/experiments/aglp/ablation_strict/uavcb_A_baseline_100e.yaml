@@ -1,3 +1,24 @@
+traincc: |
+  conda activate tcy
+  cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
+  mkdir -p logs pid
+  nohup python -u train_aglp.py \
+    --cfg configs/experiments/aglp/ablation_strict/uavcb_A_baseline_100e.yaml \
+    > logs/UAVCB_AB_Strict_A_Baseline_100e.log 2>&1 &
+  echo $! > pid/UAVCB_AB_Strict_A_Baseline_100e.pid
+  tail -f logs/UAVCB_AB_Strict_A_Baseline_100e.log
+
+  conda activate tcy
+  cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
+  python -u val_aglp.py \
+    --cfg configs/experiments/aglp/ablation_strict/uavcb_A_baseline_100e.yaml \
+    --weights runs/aglp/yolo26m_UAVCB_AGLP_V2_Strict_A_baseline_100e_seed0/weights/best.pt \
+    --split test \
+    --device 0 \
+    --batch 4 \
+    --workers 4 \
+    --warmup 3 \
+    --plots
 model:
   variant: aglp_acri_alga_v2
   name: yolo26m
@@ -25,9 +46,13 @@ model:
     positive_radius: 0.1
     hypotheses: 3
     peak_radius: 2
+    center_diversity: true
+    center_sep_px: 48.0
+    center_sep_fraction: 0.12
+    center_diversity_weight: 0.15
   alga:
     channels: 32
-    kernel_radius: 3
+    kernel_radius: 7
     local_radius: 2
     temperature: 0.1
     prior_weight: 0.35
@@ -44,23 +69,35 @@ model:
     - 0.67
     - 1.0
     - 1.5
-    hypotheses: 3
+    hypotheses: 5
     p2_channels: 16
-    p2_radius: 2
+    p2_radius: 4
     p2_weight: 0.5
     anchor_sigma: 0.1
     anchor_radius: 0.25
     quality_temperature: 0.15
+    use_fft: false
+    p2_kernel_radius: 3
   p2_channels: 256
+  tir_square_context: false
+  tir_duplicate_iou: 0.85
+  tir_context_fraction: 0.2
+  tir_min_context_px: 12.0
+  ablation:
+    use_acri: false
+    use_alga: false
+    use_reliability_fusion: false
+    fixed_roi_size: 640
+    no_alga_geometry: identity
 data:
-  rgb: configs/datasets/LRDD_v3-RGB.yaml
-  tir: configs/datasets/LRDD_v3-TIR.yaml
+  rgb: configs/datasets/UAV-CB-RGB.yaml
+  tir: configs/datasets/UAV-CB-TIR.yaml
   rgb_imgsz: 1920
   rgb_semantic_imgsz: 640
   tir_imgsz: 640
   pair_mode: relative
 train:
-  device: 5,6
+  device: 2,3
   batch: 16
   accumulate: 2
   val_batch: 2
@@ -100,20 +137,20 @@ loss:
   dfl: 1.5
   det: 1.0
   proposal: 0.5
-  alignment: 0.3
-  association: 0.5
+  alignment: 0.0
+  association: 0.0
   corr: 1.0
   center: 0.5
   size: 0.5
   giou: 1.0
   query: 0.25
-  candidate_center: 1.0
-  candidate_size: 0.5
-  candidate_quality: 1.0
-  uncertainty: 0.5
-  coverage: 1.0
-  margin: 0.5
-  compact: 0.05
+  candidate_center: 0.0
+  candidate_size: 0.0
+  candidate_quality: 0.0
+  uncertainty: 0.0
+  coverage: 0.0
+  margin: 0.0
+  compact: 0.0
   p2_corr: 0.5
   anchor: 0.5
   geometry_quality: 0.5
@@ -125,10 +162,10 @@ eval:
   preview_num: 8
 output:
   project: runs/aglp
-  name: yolo26m_LRDD_AGLP_V2_100e_seed0
+  name: yolo26m_UAVCB_AGLP_V2_Strict_A_baseline_100e_seed0
 gradient:
-  align_to_feature: 0.1
-  det_to_geometry: 0.01
+  align_to_feature: 0.0
+  det_to_geometry: 0.0
   feedback_start: 20
   feedback_ramp: 20
-  monitor_every: 20
+  monitor_every: 0
