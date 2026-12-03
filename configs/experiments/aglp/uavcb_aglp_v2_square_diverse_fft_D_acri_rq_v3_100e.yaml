@@ -4,9 +4,9 @@ traincc: |
   mkdir -p logs pid
   nohup python -u train_aglp.py \
     --cfg configs/experiments/aglp/uavcb_aglp_v2_square_diverse_fft_D_acri_rq_v3_100e.yaml \
-    > logs/UAVCB_AGLP_ACRI_RQ_V3_100e.log 2>&1 &
-  echo $! > pid/UAVCB_AGLP_ACRI_RQ_V3_100e.pid
-  tail -f logs/UAVCB_AGLP_ACRI_RQ_V3_100e.log
+    > logs/UAVCB_AGLP_ACRI_RQ_V3_100e_11.log 2>&1 &
+  echo $! > pid/UAVCB_AGLP_ACRI_RQ_V3_100e_11.pid
+  tail -f logs/UAVCB_AGLP_ACRI_RQ_V3_100e_11.log
 
   conda activate tcy
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
@@ -14,7 +14,7 @@ traincc: |
     --cfg configs/experiments/aglp/uavcb_aglp_v2_square_diverse_fft_D_acri_rq_v3_100e.yaml \
     --weights runs/aglp/yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_ACRI_RQ_V3_100e_seed0/weights/best.pt \
     --split test \
-    --device 0 \
+    --device 2 \
     --batch 4 \
     --workers 4 \
     --warmup 3 \
@@ -188,7 +188,7 @@ eval:
   rq_wbf_max_per_roi: 100
 output:
   project: runs/aglp
-  name: yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_ACRI_RQ_V3_100e_seed0
+  name: yolo26m_UAVCB_AGLP_V2_SquareDiverse_FFT_D_ACRI_RQ_V3_100e_seed0_11
 gradient:
   align_to_feature: 0.1
   det_to_geometry: 0.01

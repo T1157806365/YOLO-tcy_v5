@@ -7,6 +7,8 @@ from torch import nn
 import torch.nn.functional as F
 from .geometry import grid, sample, box_edges, iou, visible, pair_gt
 from .fft_corr import prepare_fft, correlate_fft
+from .alga_dmls import init_dmls, forward_dmls, moment_losses  # FFTD_DMLS_GTGA_CDGR_V1
+from .alga_dmls_no_cdgr import forward_no_cdgr  # FFTD_DMLS_GTGA_NO_CDGR_V1
 
 
 def flat(x): return x.flatten(0,1)
@@ -17,11 +19,18 @@ class ALGA(nn.Module):
         super().__init__();self.cfg=cfg;d=cfg['channels']
         self.rproj=nn.Conv2d(c,d,1,bias=False);self.tproj=nn.Conv2d(c,d,1,bias=False)
         self.target=nn.Conv2d(d,1,1)
-        self.refine=nn.Sequential(nn.Conv2d(d*3+1,64,3,padding=1),nn.GroupNorm(8,64),nn.SiLU(),nn.Conv2d(64,64,3,padding=1),nn.SiLU(),nn.AdaptiveAvgPool2d((3,3)),nn.Flatten(),nn.Linear(64*9,64),nn.SiLU(),nn.Linear(64,4))
-        nn.init.zeros_(self.refine[-1].weight);nn.init.zeros_(self.refine[-1].bias)
+        self.no_cdgr=cfg.get('estimator','original')=='dmls_gtga_no_cdgr'
+        if not self.no_cdgr:
+            self.refine=nn.Sequential(nn.Conv2d(d*3+1,64,3,padding=1),nn.GroupNorm(8,64),nn.SiLU(),nn.Conv2d(64,64,3,padding=1),nn.SiLU(),nn.AdaptiveAvgPool2d((3,3)),nn.Flatten(),nn.Linear(64*9,64),nn.SiLU(),nn.Linear(64,4))
+            nn.init.zeros_(self.refine[-1].weight);nn.init.zeros_(self.refine[-1].bias)
         self.register_buffer('multipliers',torch.cartesian_prod(torch.tensor(cfg['scale_x']),torch.tensor(cfg['scale_y'])).float())
         c2=p2_channels or c; f=cfg['p2_channels']; self.r2proj=nn.Conv2d(c2,f,1,bias=False);self.t2proj=nn.Conv2d(c2,f,1,bias=False)
         self.anchor_head=nn.Conv2d(f,1,1);nn.init.zeros_(self.anchor_head.weight);nn.init.constant_(self.anchor_head.bias,-4.);self.quality=nn.Sequential(nn.Linear(8,32),nn.SiLU(),nn.Linear(32,1))
+
+        self.dmls_mode=cfg.get('estimator','original') in ('dmls_gtga_cdgr','dmls_gtga_no_cdgr')
+        if self.dmls_mode:
+            if cfg['hypotheses']!=1 or cfg['scale_x']!=[1.0] or cfg['scale_y']!=[1.0]:raise ValueError('DMLS requires single scale and single hypothesis')
+            init_dmls(self,f)
 
     def forward(self,r,t,p,tm,r2=None,t2=None,tm2=None,feedback=0.):
         # Disable AMP before projection, not after projection. This also protects
@@ -32,6 +41,8 @@ class ALGA(nn.Module):
                                       None if t2 is None else t2.float(),tm2,feedback)
 
     def _forward_fp32(self,r,t,p,tm,r2=None,t2=None,tm2=None,feedback=0.):
+        if self.no_cdgr:return forward_no_cdgr(self,r,t,p,tm,r2,t2,tm2,0.)
+        if self.dmls_mode:return forward_dmls(self,r,t,p,tm,r2,t2,tm2,feedback)
         # r: B*K,C,Hr,Wr; t: B,C,Ht,Wt. TIR feature extraction reused.
         b,k=p['origin'].shape[:2];n=b*k;d=self.cfg['channels'];a=flat(p['anchor']).float();h,w=t.shape[-2:]; rh,rw=r.shape[-2:]
         rr=F.normalize(self.rproj(r).float(),dim=1,eps=1e-4);tt=F.normalize(self.tproj(t).float(),dim=1,eps=1e-4)
@@ -128,7 +139,7 @@ class ALGA(nn.Module):
             quality=self.quality(features.detach()).squeeze(-1)
         return dict(logits=logits,coarse_center=p3_center,coarse_scale=p3_scale,p2_center=center,p2_scale=base,center=refined,scale=final,det_center=dc,det_scale=ds,scales=scale,query_target=target,valid=valid,anchor=a,anchor0=a0,anchor_heat=ah,fine_logits=fine_logits,fine_centers=fc,fine_scales=bases,fine_valid=fine_valid,quality_logit=quality)
 
-    def supervise(self,g,p,batch,min_visible):
+    def _supervise_original(self,g,p,batch,min_visible):
         b,k=p['origin'].shape[:2];n=b*k;r,t,valid=pair_gt(batch)
         r=r[:,None].expand(-1,k,-1).reshape(n,4);t=t[:,None].expand(-1,k,-1).reshape(n,4);ok=valid[:,None].expand(-1,k).reshape(n)
         o,z=flat(p['origin']),flat(p['extent']); a=g['anchor']; rl=torch.cat(((r[:,:2]-o)/z,r[:,2:]/z),1);edges=box_edges(rl)
@@ -162,3 +173,8 @@ class ALGA(nn.Module):
             qo=g['center']-a*g['scale'];rect=torch.cat((qo,qo+g['scale']),-1).clamp(0,1);tc=visible(box_edges(t),rect);qt=iou(box_edges(mapped),box_edges(t))*tc*positive
         quality=avg(F.binary_cross_entropy_with_logits(g['quality_logit'],qt,reduction='none'),ok)
         return dict(corr=corr,p2_corr=p2_corr,anchor=anchor,center=center,size=size,giou=giou,query=query,geometry_quality=quality),dict(positive=positive,mapped=mapped,coarse=coarse,gt_t=t,true_scale=true_scale,gt_r=rl,attainable=attainable,quality_target=qt,quality_mask=ok)
+
+    def supervise(self,g,p,batch,min_visible):
+        losses,diag=self._supervise_original(g,p,batch,min_visible)
+        if self.dmls_mode:losses.update(moment_losses(g,diag,self.cfg))
+        return losses,diag

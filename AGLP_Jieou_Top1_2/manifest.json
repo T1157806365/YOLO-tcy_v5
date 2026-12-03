@@ -1,0 +1,56 @@
+{
+  "aglp_jieou/acri.py": {
+    "before": [
+      "a4def5ec0632dcb32c9dac870b14328223822551d813cbaa2f7b90496b14f87f"
+    ],
+    "after": "5c193531f5637ab5df877d9b78a6de97ad904e372cc361ee83c25c2b77c6f083"
+  },
+  "aglp_jieou/geometry.py": {
+    "before": [
+      "46b62769cbed003ef4f4aa3f6de2cda0d9a0d5f6050b01f13ce3f7bd4f1ca72e"
+    ],
+    "after": "80a1e8d2a72417fe2917bd9ed263e09cea518a3f37025f0df085d1794906a062"
+  },
+  "aglp_jieou/model.py": {
+    "before": [
+      "e04f544b1e5cc5674143aab64db423ad161829403fe630e602f9e561d4b4f7a9"
+    ],
+    "after": "730a67be4defe2c044e9094e4ae3bbeaa52d1d7e7f3fb6ac0ec6c44a51e5ed48"
+  },
+  "aglp_jieou/runner.py": {
+    "before": [
+      "ba6647b7af45b16ae1c0ab43a1a47502e3398545233efb8f660c91fcc1565209"
+    ],
+    "after": "bbc7f48ffad49ad27e8e7b0d8b21d0507b0496fd7a584ca2bea401fdb2cba299"
+  },
+  "aglp_jieou/ablation.py": {
+    "before": [
+      "f0f817c86543dbb7629905658645340c82d908a62a5ccc671d82c24cf1f6d3e4"
+    ],
+    "after": "3750d64e4b351e73d8ac0e663571b4867a0fcdcf3b02106cdf4c2f6346509532"
+  },
+  "aglp_jieou/settings.py": {
+    "before": [
+      "01f4718b0bd055dee99ece3c7b5c917faf3519136357b5e28645bb41d6bfa46a"
+    ],
+    "after": "79813ba353a2f30052c588881fd65fb4a39bc32d172fda98f7e110b6851919b8"
+  },
+  "aglp_jieou/test_top1.py": {
+    "before": [
+      null
+    ],
+    "after": "e070ff8e9bcabea5e881b785c3803fd6425b73f00d86fe3b9fbf4adbfc31c8ad"
+  },
+  "configs/experiments/aglp_jieou/uavcb_aglp_jieou_wide_top1_100e.yaml": {
+    "before": [
+      null
+    ],
+    "after": "2ae7ccc94d95bb18bf261d744487e8d601efd4f6f974eeb5989261be40e15c46"
+  },
+  "configs/experiments/aglp_jieou/uavcb_aglp_jieou_compact_top1_100e.yaml": {
+    "before": [
+      null
+    ],
+    "after": "35eb6dd288f5dc9e05bb9a072ee9a549f0c922521918070eed6db55bafa4b4cb"
+  }
+}

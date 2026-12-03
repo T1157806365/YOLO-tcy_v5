@@ -2,19 +2,19 @@ traincc: |
   conda activate tcy
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
   mkdir -p logs pid
-  nohup python -u train_aglp.py \
-    --cfg configs/experiments/aglp/ablation_strict/uavcb_B_acri_only_100e.yaml \
-    > logs/UAVCB_AB_Strict_B_ACRI_Only_100e.log 2>&1 &
-  echo $! > pid/UAVCB_AB_Strict_B_ACRI_Only_100e.pid
-  tail -f logs/UAVCB_AB_Strict_B_ACRI_Only_100e.log
+  nohup python -u -m aglp_jieou.train \
+    --cfg configs/experiments/aglp_jieou/uavcb_aglp_base.yaml \
+    > logs/UAVCB_AGLP_base.log 2>&1 &
+  echo $! > pid/UAVCB_AGLP_base.pid
+  tail -f logs/UAVCB_AGLP_base.log
 
   conda activate tcy
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
-  python -u val_aglp.py \
-    --cfg configs/experiments/aglp/ablation/uavcb_A_baseline_100e.yaml \
-    --weights runs/aglp/yolo26m_UAVCB_AGLP_V2_Ablation_A_baseline_100e_seed0/weights/best.pt \
+  python -u -m aglp_jieou.val \
+    --cfg configs/experiments/aglp_jieou/uavcb_aglp_base.yaml \
+    --weights runs/aglp_jieou/yolo26m_UAVCB_AGLP_base_100e_seed0/weights/best.pt \
     --split test \
-    --device 0 \
+    --device 3 \
     --batch 4 \
     --workers 4 \
     --warmup 3 \
@@ -57,38 +57,38 @@ model:
     temperature: 0.1
     prior_weight: 0.35
     border_penalty: 0.2
-    max_center_px: 24.0
-    max_log_scale: 0.5
     target_sigma: 1.5
     scale_sigma: 0.35
     scale_x:
-    - 0.67
     - 1.0
-    - 1.5
     scale_y:
-    - 0.67
     - 1.0
-    - 1.5
-    hypotheses: 5
+    hypotheses: 1
     p2_channels: 16
     p2_radius: 4
     p2_weight: 0.5
     anchor_sigma: 0.1
     anchor_radius: 0.25
     quality_temperature: 0.15
-    use_fft: false
+    use_fft: true
     p2_kernel_radius: 3
+    estimator: dmls_gtga_no_cdgr
+    fft_roi_chunk: 2
+    query_window_sigma: 0.2
+    moment_window_fraction: 0.2
+    moment_floor_cells: 0.5
+    moment_max_ratio: 2.0
+    moment_blend: 0.75
   p2_channels: 256
-  tir_square_context: false
+  tir_square_context: true
   tir_duplicate_iou: 0.85
   tir_context_fraction: 0.2
   tir_min_context_px: 12.0
   ablation:
-    use_acri: true
-    use_alga: false
-    use_reliability_fusion: false
-    fixed_roi_size: 640
-    no_alga_geometry: identity
+    use_acri: false  # false: ordinary fixed-size Top-2 RGB proposals
+    use_alga: false  # false: strict identity sampling, no predicted geometry
+    fixed_roi_size: 640  # used only when ACRI is off
+  fusion: add  # reliability / add / concat; reliability becomes add if ALGA is off
 data:
   rgb: configs/datasets/UAV-CB-RGB.yaml
   tir: configs/datasets/UAV-CB-TIR.yaml
@@ -97,7 +97,7 @@ data:
   tir_imgsz: 640
   pair_mode: relative
 train:
-  device: 5,6
+  device: 0,4
   batch: 16
   accumulate: 2
   val_batch: 2
@@ -115,6 +115,14 @@ train:
   align_warmup: 10
   val_interval: 1
   amp_init_scale: 32.0
+  optimizer: SGD  # SGD / AdamW; AdamW reads the separate adamw block
+  adamw:
+    lr0: 0.0005
+    weight_decay: 0.01
+    betas:
+    - 0.9
+    - 0.999
+    eps: 1.0e-08
 augment:
   fliplr: 0.5
   flipud: 0.0
@@ -137,7 +145,7 @@ loss:
   dfl: 1.5
   det: 1.0
   proposal: 0.5
-  alignment: 0.0
+  alignment: 0.3
   association: 0.5
   corr: 1.0
   center: 0.5
@@ -154,18 +162,23 @@ loss:
   p2_corr: 0.5
   anchor: 0.5
   geometry_quality: 0.5
+  moment_heat: 0.25
+  moment_scale: 0.5
 eval:
   conf: 0.001
   iou: 0.7
   crop_nms_iou: 0.5
   max_det: 300
   preview_num: 8
+  cross_roi_mode: native
 output:
-  project: runs/aglp
-  name: yolo26m_UAVCB_AGLP_V2_Strict_B_acri_only_100e_seed0
+  project: runs/aglp_jieou
+  name: yolo26m_UAVCB_AGLP_base_100e_seed0
 gradient:
-  align_to_feature: 0.0
+  align_to_feature: 0.1
   det_to_geometry: 0.0
   feedback_start: 20
   feedback_ramp: 20
-  monitor_every: 0
+  monitor_every: 20
+decoupling:
+  enabled: true  # false is only the full-model legacy equivalence reference

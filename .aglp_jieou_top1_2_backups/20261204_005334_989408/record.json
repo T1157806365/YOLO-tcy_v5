@@ -1,0 +1,14 @@
+{
+  "root": "/mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5",
+  "files": {
+    "aglp_jieou/acri.py": "a4def5ec0632dcb32c9dac870b14328223822551d813cbaa2f7b90496b14f87f",
+    "aglp_jieou/geometry.py": "46b62769cbed003ef4f4aa3f6de2cda0d9a0d5f6050b01f13ce3f7bd4f1ca72e",
+    "aglp_jieou/model.py": "e04f544b1e5cc5674143aab64db423ad161829403fe630e602f9e561d4b4f7a9",
+    "aglp_jieou/runner.py": "ba6647b7af45b16ae1c0ab43a1a47502e3398545233efb8f660c91fcc1565209",
+    "aglp_jieou/ablation.py": "f0f817c86543dbb7629905658645340c82d908a62a5ccc671d82c24cf1f6d3e4",
+    "aglp_jieou/settings.py": "01f4718b0bd055dee99ece3c7b5c917faf3519136357b5e28645bb41d6bfa46a",
+    "aglp_jieou/test_top1.py": null,
+    "configs/experiments/aglp_jieou/uavcb_aglp_jieou_wide_top1_100e.yaml": null,
+    "configs/experiments/aglp_jieou/uavcb_aglp_jieou_compact_top1_100e.yaml": null
+  }
+}

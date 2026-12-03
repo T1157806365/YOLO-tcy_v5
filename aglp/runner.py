@@ -16,6 +16,8 @@ from datasets.rsdt_dataset import build_rsdt_dataset
 from engine.runtime import load_config, set_seed, parse_device_ids, select_device, preprocess_batch, autocast_context, make_grad_scaler, synchronize
 from engine.evaluator import prepare_semantic_ground_truth, process_single_image, tensor_to_bgr
 from .model import AGLP
+from .optimizer_factory import settings as optimizer_settings, build_optimizer, check_resume_optimizer, describe_optimizer  # AGLP_OPTIMIZER_YAML_V1
+from .mono_loss import validate as validate_mono, enabled as mono_enabled  # AGLP_NOCDGR_MONO_V1
 from .acri_refine import summarize_counts as summarize_rq
 
 
@@ -28,6 +30,8 @@ def load_cfg(path):
     if m['local_input']%32 or a['topk']!=2 or not 32<=a['min_crop']<=a['max_crop']<=1920:raise ValueError('Invalid ROI settings')
     if a['dim']%8 or a['dim']%a['heads'] or a['tokens']<2 or not al['scale_x'] or not al['scale_y'] or min(al['scale_x']+al['scale_y'])<=0:raise ValueError('Invalid attention/scale settings')
     if t['batch']<1 or t['accumulate']<1 or t['epochs']<1:raise ValueError('Invalid training configuration')
+    validate_mono(cfg)
+    optimizer_settings(cfg['train'])
     return cfg
 
 
@@ -117,6 +121,10 @@ def evaluate(net,loader,device,cfg,rank=0,world=1,plots=None,benchmark=False,war
     metric.process(plot=False);p,r,a50,ap=map(float,metric.mean_results())
     out=dict(P=p,R=r,AP50=a50,AP75=float(metric.box.map75),AP5095=ap,images=seen,**summarize(counts),counts=counts)
     out.update(summarize_rq(counts))
+    if 'moment_count' in counts:  # FFTD_DMLS_GTGA_CDGR_V1
+        den=counts['moment_count']
+        for dst,src in (('moment_iou_conditional','moment_iou_sum'),('prior_scale_log_error','moment_pre_scale_err_sum'),('moment_scale_log_error','moment_scale_err_sum')):
+            out[dst]=counts[src]/den if den else None
     # Undefined module-specific diagnostic metrics are N/A, not fabricated zeros.
     ab=cfg['model'].get('ablation',{})
     if not ab.get('use_acri',True):
@@ -146,11 +154,16 @@ def _pretty_epoch(e, cfg, sums, report, lr, train_seconds, gpu_mem, val_seconds,
     ramp=min(1.,(e+1)/max(tc['align_warmup'],1))
     print(f'\n[EPOCH {e+1:03d}/{tc["epochs"]}] LR={lr:.9g} train={train_seconds:.1f}s GPU_mem={gpu_mem:.2f}GiB skipped_steps={skips}',flush=True)
     print('[TRAIN LOCAL] '+_log_fields(sums,('det','total')))
+    if mono_enabled(cfg):
+        print('[TRAIN MONO] '+_log_fields(sums,('mono_rgb','mono_tir','mono_rgb_weighted','mono_tir_weighted','mono_weighted','mono_ramp')))
+        print('[TRAIN MONO TIR ROI] '+_log_fields(sums,('mono_tir_pos','mono_tir_neg','mono_tir_keep_ratio','mono_tir_align_iou','mono_tir_rejected_rgb_positive'),4))
     print('[TRAIN ACRI] '+_log_fields(sums,('proposal','association','range_loss'))+f' proposal_weighted={lc["proposal"]*sums["proposal"]:.5f}')
     print('[TRAIN CANDIDATE] '+_log_fields(sums,('candidate_center','candidate_size','candidate_quality','candidate_uncertainty','candidate_coverage','candidate_margin','candidate_compact','candidate_association')))
     if cfg['model']['acri'].get('refine',{}).get('enabled',False):
         print('[TRAIN ACRI RQ] '+_log_fields(sums,('candidate_feedback','candidate_dense_center','candidate_dense_quality')))
     print('[TRAIN ALGA] '+_log_fields(sums,('align','align_corr','align_p2_corr','align_anchor','align_center','align_size','align_giou','align_query','align_geometry_quality')))
+    if cfg['model']['alga'].get('estimator') in ('dmls_gtga_cdgr','dmls_gtga_no_cdgr'):  # FFTD_DMLS_GTGA_NO_CDGR_V1
+        print(('[TRAIN DMLS GTGA NO CDGR] ' if cfg['model']['alga'].get('estimator')=='dmls_gtga_no_cdgr' else '[TRAIN DMLS GTGA CDGR] ')+_log_fields(sums,('align_moment_heat','align_moment_scale')))
     print('[TRAIN FUSION] '+_log_fields(sums,('geometry_quality','tir_weight_p3','tir_weight_p4','tir_weight_p5','geometry_feedback')))
     probes=sums.get('grad_probes',0.);print('[GRAD FEATURE P3] '+_log_fields({key:sums.get(key,0.)/probes if probes>0 else None for key in ('grad_det','grad_align','grad_cos')},('grad_det','grad_align','grad_cos'))+f' probe_fraction={probes:.4f}')
     print(f'[ALIGN WEIGHT] align_weighted={lc["alignment"]*ramp*sums["align"]:.5f} align_ramp={ramp:.5f}')
@@ -217,7 +230,8 @@ def train_main():
     try:
         set_seed(tc['seed']+rank,tc.get('deterministic',False));bs=1 if args.smoke else tc['batch']//world;acc=1 if args.smoke else tc['accumulate']
         if not args.smoke and (tc['batch']%world or bs<1):raise ValueError('Global batch must be divisible by world size')
-        net=AGLP(cfg,pretrained=not bool(args.resume),verbose=rank==0).to(device);opt=torch.optim.SGD(net.parameters(),lr=tc['lr0'],momentum=tc['momentum'],weight_decay=tc['weight_decay'],nesterov=True)
+        net=AGLP(cfg,pretrained=not bool(args.resume),verbose=rank==0).to(device);opt=build_optimizer(net,tc)
+        if rank==0:print(describe_optimizer(opt),flush=True)
         sched=torch.optim.lr_scheduler.LambdaLR(opt,lambda e:tc['lrf']+(1-tc['lrf'])*(1+math.cos(math.pi*min(e,tc['epochs'])/tc['epochs']))/2)
         scaler=torch.amp.GradScaler('cuda',enabled=bool(tc['amp'] and device.type=='cuda'),init_scale=tc.get('amp_init_scale',32.));run=Path(cfg['output']['project'])/cfg['output']['name'];start=0;best=-1.;best_align=-1.
         if args.resume:
@@ -225,7 +239,8 @@ def train_main():
             if ck['architecture']!=net.architecture:raise ValueError('V2 requires V2 checkpoint; restore V1 code to resume V1')
             for key in ('model','data','loss','augment','gradient'):
                 if ck['config'][key]!=cfg[key]:raise ValueError(f'Resume configuration mismatch: {key}')
-            if any(ck['config']['train'][key]!=tc[key] for key in ('batch','accumulate','epochs','lr0','lrf','momentum','weight_decay')):raise ValueError('Resume optimizer configuration mismatch')
+            check_resume_optimizer(ck['config']['train'],tc)
+            if mono_enabled(cfg) and ck['config']['train'].get('mono_warmup',10)!=tc.get('mono_warmup',10):raise ValueError('Resume Mono warmup mismatch')
             net.load_state_dict(ck['model'],strict=True);opt.load_state_dict(ck['optimizer']);sched.load_state_dict(ck['scheduler']);scaler.load_state_dict(ck['scaler']);start=ck['epoch']+1;best=ck['best'];best_align=ck.get('best_align',-1.)
             # Native E2ELoss may maintain internal training schedule; restored below after creation.
             criterion_state=ck.get('criterion_state')

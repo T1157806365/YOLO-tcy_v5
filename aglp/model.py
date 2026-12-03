@@ -9,6 +9,7 @@ from .acri import ACRI
 from .acri_refine import diagnostic_counts
 from .postprocess_refine import local_reliability, finish as finish_cross_roi
 from .alga import ALGA, flat
+from .mono_loss import enabled as mono_enabled, auxiliary as mono_auxiliary  # AGLP_NOCDGR_MONO_V1
 from .ablation import FixedCandidates, PriorGeometry, IdentityGeometry
 from .geometry import grid, sample, source_mask, high_to_sem, local_labels, pair_gt, box_edges, visible, iou, square_context
 
@@ -98,7 +99,8 @@ class AGLP(nn.Module):
             weights.append(weight)
             fused[j]=rf[j]+tf[j]*mask*weight[:,None,None,None].to(rf[j].dtype)
         raw=d.forward_head(fused)
-        return raw,dict(p=p,g=g,ro=ro,to=to,rgb=rgb,tir=tir,valid=valid,tir_origin=so,tir_extent=sz,tir_square_valid=square_valid,tir_aligned_features=tf,weights=torch.stack(weights,1),shared=rf[self.p3],feedback=feedback)
+        mono_inputs={"mono_rgb_features":rf} if training and mono_enabled(self.cfg) else {}
+        return raw,dict(p=p,g=g,ro=ro,to=to,rgb=rgb,tir=tir,valid=valid,tir_origin=so,tir_extent=sz,tir_square_valid=square_valid,tir_aligned_features=tf,weights=torch.stack(weights,1),shared=rf[self.p3],feedback=feedback,**mono_inputs)
 
     def forward(self,batch):
         raw,x=self.encode(batch,True);p,g=x['p'],x['g'];b=len(batch['rgb_img']);k=self.num_rois
@@ -111,6 +113,10 @@ class AGLP(nn.Module):
         det,items=self.detector.loss(labels,preds=raw);det=det.sum()/max(b*k,1)
         ramp=min(1.,(self.epoch+1)/max(self.cfg['train']['align_warmup'],1));total=l['det']*det+l['proposal']*proposal+l['alignment']*ramp*align
         stats=dict(total=total.detach(),det=det.detach(),proposal=proposal.detach(),align=align.detach(),association=assoc.detach(),range_loss=p['range_loss'].detach(),**{f'align_{key}':v.detach() for key,v in al.items()})
+        if mono_enabled(self.cfg):
+            mono,mono_stats=mono_auxiliary(self,batch,x,labels,det)
+            total=total+mono
+            stats.update(mono_stats,total=total.detach())
         stats.update({(key if key.startswith('candidate_') else f'candidate_{key}'):v.detach() for key,v in p['aux'].items()})
         stats.update(geometry_quality=g['quality_logit'].detach().sigmoid().mean(),geometry_feedback=det.new_tensor(x['feedback']),**{f'tir_weight_p{j+3}':x['weights'][:,j].detach().mean() for j in range(3)})
         # Feature gradient probe (not a parameter-gradient measurement). Sparse monitoring only.
@@ -183,6 +189,12 @@ class AGLP(nn.Module):
         association= torch.nn.functional.cosine_similarity(p['tir_prob'][:,0].float(),p['tir_prob'][:,1].float(),dim=-1,eps=1e-8)
         counts.update(roi_pair_count=b,rgb_center_distance_sum=float(rd.sum()),tir_center_distance_sum=float(td.sum()),rgb_same_center_count=int((rd<=1.).sum()),tir_same_center_count=int((td<=1.).sum()),rgb_pair_iou_sum=float(ri.sum()),tir_pair_iou_sum=float(ti.sum()),rgb_duplicate_index_count=int((p['selected_index'][:,0]==p['selected_index'][:,1]).sum()),tir_association_similarity_sum=float(association.sum()),tir_square_covered=int((sqcov&ok[:,None]).any(1).sum()),tir_square_valid_sum=float(x['tir_square_valid'].mean((1,2,3)).sum()))
         counts.update(diagnostic_counts(p,batch,self.min_visible,self.size))
+        if 'moment_scale' in g:  # FFTD_DMLS_GTGA_CDGR_V1
+            ms=g['moment_scale'].reshape(b,k,2)
+            moment_iou=iou(ref,box_edges(torch.cat((a+(t[:,None,:2]-pc)/ms,t[:,None,2:]/ms),-1)))
+            pre_err=(ps.clamp_min(1e-6).log()-true_scale.clamp_min(1e-6).log()).abs().mean(-1)
+            moment_err=(ms.clamp_min(1e-6).log()-true_scale.clamp_min(1e-6).log()).abs().mean(-1)
+            counts.update(moment_count=int(eligible.sum()),moment_iou_sum=float((moment_iou*eligible).sum()),moment_pre_scale_err_sum=float((pre_err*eligible).sum()),moment_scale_err_sum=float((moment_err*eligible).sum()))
         return counts
 
 
