@@ -18,6 +18,7 @@ from engine.evaluator import prepare_semantic_ground_truth, process_single_image
 from .model import AGLP
 from .optimizer_factory import settings as optimizer_settings, build_optimizer, check_resume_optimizer, describe_optimizer  # AGLP_OPTIMIZER_YAML_V1
 from .settings import validate, model_signature
+from . import stage_training as st  # AGLP_STAGE_TRAINING_V1
 from .acri_refine import summarize_counts as summarize_rq
 
 
@@ -26,12 +27,16 @@ def load_cfg(path):
     if cfg['model']['variant']!='aglp_acri_alga_v2':raise ValueError('Not AGLP config')
     if cfg['model']['name']!='yolo26m' or cfg['model']['nc']!=1: raise ValueError('V2 supports YOLO26m single class')
     m=cfg['model'];d=cfg['data'];a=m['acri'];al=m['alga'];t=cfg['train']
-    if d['rgb_semantic_imgsz']!=640 or d['tir_imgsz']!=640 or d['rgb_imgsz']!=1920:raise ValueError('V2 requires 1920/640/640 letterboxes')
+    if d['rgb_semantic_imgsz']!=640 or d['tir_imgsz']!=640:
+        raise ValueError('RGB semantic and TIR must remain 640')
+    if type(d['rgb_imgsz']) is not int or d['rgb_imgsz']%32 or d['rgb_imgsz']<a['max_crop']:
+        raise ValueError('RGB high size must be a multiple of 32 and >= max_crop')
     if m['local_input']%32 or a['topk'] not in (1,2) or not 32<=a['min_crop']<=a['max_crop']<=1920:raise ValueError('Invalid ROI settings')
     if a['dim']%8 or a['dim']%a['heads'] or a['tokens']<2 or not al['scale_x'] or not al['scale_y'] or min(al['scale_x']+al['scale_y'])<=0:raise ValueError('Invalid attention/scale settings')
     if t['batch']<1 or t['accumulate']<1 or t['epochs']<1:raise ValueError('Invalid training configuration')
     validate(cfg)
     optimizer_settings(cfg['train'])
+    st.config(cfg)
     return cfg
 
 
@@ -215,7 +220,9 @@ def _report_bad_grads(net,rank,e,bi,scale):
 
 
 def train_main():
-    p=argparse.ArgumentParser();p.add_argument('--cfg',required=True);p.add_argument('--device');p.add_argument('--resume');p.add_argument('--smoke',action='store_true');p.add_argument('--no-amp',action='store_true',help='FP32 diagnostic; only with --smoke');args=p.parse_args();cfg=load_cfg(args.cfg);tc=cfg['train'];
+    p=argparse.ArgumentParser();p.add_argument('--cfg',required=True);p.add_argument('--device');p.add_argument('--resume');p.add_argument('--init-weights',help='Strict model-only initialization; starts stage 2 with fresh optimizer');p.add_argument('--smoke',action='store_true');p.add_argument('--no-amp',action='store_true',help='FP32 diagnostic; only with --smoke');args=p.parse_args();cfg=load_cfg(args.cfg);tc=cfg['train'];stage=st.config(cfg)
+    if args.resume and args.init_weights:p.error('--resume and --init-weights are mutually exclusive')
+    if args.init_weights and not stage:p.error('--init-weights requires stage_training.enabled')
     if args.no_amp:
         if not args.smoke:p.error('--no-amp is for --smoke; set train.amp in YAML for full training')
         tc['amp']=False
@@ -224,6 +231,7 @@ def train_main():
     if world==1 and len(ids)>1 and not args.smoke:
         env=dict(os.environ);env['CUDA_VISIBLE_DEVICES']=','.join(map(str,ids));argv=[sys.executable,'-m','torch.distributed.run','--standalone',f'--nproc_per_node={len(ids)}','-m','aglp_jieou.train','--cfg',args.cfg,'--device',','.join(map(str,ids))]
         if args.resume:argv+=['--resume',args.resume]
+        if args.init_weights:argv+=['--init-weights',args.init_weights]
         os.execvpe(sys.executable,argv,env)
     if world>1:
         idx=local if os.environ.get('CUDA_VISIBLE_DEVICES') else ids[local];torch.cuda.set_device(idx);device=torch.device('cuda',idx);dist.init_process_group('nccl',timeout=timedelta(hours=3))
@@ -231,20 +239,29 @@ def train_main():
     try:
         set_seed(tc['seed']+rank,tc.get('deterministic',False));bs=1 if args.smoke else tc['batch']//world;acc=1 if args.smoke else tc['accumulate']
         if not args.smoke and (tc['batch']%world or bs<1):raise ValueError('Global batch must be divisible by world size')
-        net=AGLP(cfg,pretrained=not bool(args.resume),verbose=rank==0).to(device);opt=build_optimizer(net,tc)
+        net=AGLP(cfg,pretrained=not bool(args.resume or args.init_weights),verbose=rank==0).to(device);opt=st.build(net,tc) if stage else build_optimizer(net,tc)
         if rank==0:print(describe_optimizer(opt),flush=True)
-        sched=torch.optim.lr_scheduler.LambdaLR(opt,lambda e:tc['lrf']+(1-tc['lrf'])*(1+math.cos(math.pi*min(e,tc['epochs'])/tc['epochs']))/2)
+        sched=st.Schedule(opt,tc,stage) if stage else torch.optim.lr_scheduler.LambdaLR(opt,lambda e:tc['lrf']+(1-tc['lrf'])*(1+math.cos(math.pi*min(e,tc['epochs'])/tc['epochs']))/2)
         scaler=torch.amp.GradScaler('cuda',enabled=bool(tc['amp'] and device.type=='cuda'),init_scale=tc.get('amp_init_scale',32.));run=Path(cfg['output']['project'])/cfg['output']['name'];start=0;best=-1.;best_align=-1.
         if args.resume:
             ck=torch.load(args.resume,map_location='cpu',weights_only=False)
             if ck['architecture']!=net.architecture:raise ValueError('V2 requires V2 checkpoint; restore V1 code to resume V1')
             for key in ('model','data','loss','augment','gradient'):
                 if (model_signature(ck['config'][key])!=model_signature(cfg[key]) if key=='model' else ck['config'][key]!=cfg[key]):raise ValueError(f'Resume configuration mismatch: {key}')
+            if st.config(ck['config'])!=stage:raise ValueError('Resume configuration mismatch: stage_training; use --init-weights for old checkpoints')
             check_resume_optimizer(ck['config']['train'],tc)
             net.load_state_dict(ck['model'],strict=True);opt.load_state_dict(ck['optimizer']);sched.load_state_dict(ck['scheduler']);scaler.load_state_dict(ck['scaler']);start=ck['epoch']+1;best=ck['best'];best_align=ck.get('best_align',-1.)
             # Native E2ELoss may maintain internal training schedule; restored below after creation.
             criterion_state=ck.get('criterion_state')
         else:criterion_state=None
+        if args.init_weights:
+            ck=torch.load(args.init_weights,map_location='cpu',weights_only=False)
+            if ck['architecture']!=net.architecture:raise ValueError('Init checkpoint architecture mismatch')
+            for key in ('model','data','loss','augment','gradient'):
+                if (model_signature(ck['config'][key])!=model_signature(cfg[key]) if key=='model' else ck['config'][key]!=cfg[key]):raise ValueError(f'Init configuration mismatch: {key}')
+            net.load_state_dict(ck['model'],strict=True);start=stage['stage1_epochs'];sched.set_epoch(start)
+            if rank==0:print(f'[STAGE INIT] source epoch={ck["epoch"]+1}; fresh optimizer; start epoch={start+1}',flush=True)
+            del ck
         if not args.smoke and not args.resume and (run/'weights'/'last.pt').exists():raise FileExistsError(f'{run} already exists; use --resume or new output.name')
         if rank==0 and not args.smoke:
             run.mkdir(parents=True,exist_ok=True);(run/'config.json').write_text(json.dumps(cfg,indent=2,ensure_ascii=False))
@@ -260,9 +277,19 @@ def train_main():
         best_epoch,best_align_epoch=_best_epoch_from_history(run,best,best_align,start) if rank==0 and args.resume else (None,None)
         smoke_clean=0;smoke_positive=False
         for e in range(start,tc['epochs']):
-            epoch_lr=float(opt.param_groups[0]['lr']);epoch_start=time.perf_counter()
+            if stage and e==stage['stage1_epochs'] and stage['restore_stage1_best'] and not args.init_weights and not args.smoke:
+                source=run/'weights'/'best.pt'
+                if not source.is_file():raise FileNotFoundError(f'Stage1 best missing: {source}')
+                source_epoch=st.restore_best(net,opt,source)
+                if rank==0:print(f'[STAGE RESTORE] stage1 best epoch={source_epoch}; optimizer moments reset',flush=True)
+            if stage:sched.set_epoch(e)
+            epoch_lr=float(next((g['lr'] for g in opt.param_groups if g.get('stage_role')=='local'),opt.param_groups[0]['lr']));epoch_start=time.perf_counter()
             if device.type=='cuda':torch.cuda.reset_peak_memory_stats(device)
             net.set_epoch(e);model.train();opt.zero_grad(set_to_none=True);sums={};steps=0;skips=0
+            phase=0
+            if stage:
+                phase,rates=st.prepare(net,opt,sched,e,args.smoke)
+                if rank==0:print(f'[STAGE {phase}] epoch={e+1} lr={rates} region_frozen={phase==2} assist_prob={net.acri.cfg["assist_prob"]}',flush=True)
             if sampler:sampler.set_epoch(e)
             bar=tqdm(tr,desc=f'AGLP {e+1}/{tc["epochs"]}',disable=rank!=0)
             for bi,batch in enumerate(bar):
@@ -276,6 +303,7 @@ def train_main():
                     if not bool(valid):raise FloatingPointError(f'Non-finite forward loss at epoch {e+1} batch {bi}: {stats}')
                     scaler.scale(loss/window).backward()
                 if boundary:
+                    if stage:st.discard_frozen(opt,phase)
                     scaler.unscale_(opt)
                     # Reject non-finite gradients before clipping can overwrite evidence.
                     local_good=True
@@ -358,6 +386,18 @@ def val_main():
             for field in ('context','uncertainty_margin','overlap_lambda'):
                 old['acri'].get('compact_top2',{}).pop(field,None);new['acri'].get('compact_top2',{}).pop(field,None)
             if model_signature(old)!=model_signature(new):raise ValueError('ROI transfer: non-ROI model settings differ')
+        elif key == 'data':
+            old_data = dict(ck['config'][key])
+            new_data = dict(cfg[key])
+            old_size = old_data.pop('rgb_imgsz', None)
+            new_size = new_data.pop('rgb_imgsz', None)
+            if old_data != new_data:
+                diff = {k: (old_data.get(k), new_data.get(k))
+                        for k in old_data.keys() | new_data.keys()
+                        if old_data.get(k) != new_data.get(k)}
+                raise ValueError(f'Checkpoint/config mismatch: data: {diff}')
+            if old_size != new_size:
+                print(f'[RESOLUTION TRANSFER] RGB High: {old_size} -> {new_size}')
         elif (model_signature(ck['config'][key])!=model_signature(cfg[key]) if key=='model' else ck['config'][key]!=cfg[key]):raise ValueError(f'Checkpoint/config mismatch: {key}')
     device=select_device(args.device);net=AGLP(cfg,pretrained=False).to(device);net.load_state_dict(ck['model'],strict=True);net.eval();net.set_epoch(ck['epoch']);print('[AGLP STRICT LOADED]',args.weights,'epoch',ck['epoch']+1,flush=True)
     loader,_=make_loader(cfg,args.split,args.batch,args.workers);out=Path(args.weights).resolve().parent.parent/'evaluation'/args.split/('jieou_'+Path(args.weights).stem+('_roi_transfer_'+Path(args.cfg).stem if args.roi_transfer else ''));out.mkdir(parents=True,exist_ok=True)
