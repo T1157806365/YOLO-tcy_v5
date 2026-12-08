@@ -25,7 +25,7 @@ from .acri_refine import summarize_counts as summarize_rq
 def load_cfg(path):
     cfg=load_config(path)
     if cfg['model']['variant']!='aglp_acri_alga_v2':raise ValueError('Not AGLP config')
-    if cfg['model']['name']!='yolo26m' or cfg['model']['nc']!=1: raise ValueError('V2 supports YOLO26m single class')
+    if cfg['model']['nc']!=1: raise ValueError('AGLP requires single-class detection')  # AGLP_AUTO_YOLO_NAME_V1
     m=cfg['model'];d=cfg['data'];a=m['acri'];al=m['alga'];t=cfg['train']
     if d['rgb_semantic_imgsz']!=640 or d['tir_imgsz']!=640:
         raise ValueError('RGB semantic and TIR must remain 640')

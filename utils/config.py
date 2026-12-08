@@ -369,7 +369,7 @@ def parse_model_name(model_name: str):
     name = str(model_name).strip().lower()
 
     match = re.fullmatch(
-        r"(yolo(?:5|6|7|8|9|10|11|12|26))([nsm])(u)?(?:-p2)?",
+        r"(yolo(?:5|6|7|8|9|10|11|12|26))([nsmlx])(u)?(?:-p2)?",
         name,
     )
 

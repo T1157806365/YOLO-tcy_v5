@@ -14,14 +14,14 @@ traincc: |
     --cfg configs/experiments/aglp_jieou/uavcb_aglp_jieou_100e_26s.yaml \
     --weights runs/aglp_jieou/yolo26s_UAVCB_AGLP_Jieou_Full_100e_seed0/weights/best.pt \
     --split test \
-    --device 0 \
+    --device 3 \
     --batch 4 \
     --workers 4 \
     --warmup 3 \
     --plots
 model:
   variant: aglp_acri_alga_v2
-  name: yolo26s
+  name: yolo26n
   nc: 1
   p3_channels: 512
   local_input: 640

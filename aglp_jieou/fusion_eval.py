@@ -55,8 +55,8 @@ def main():
     net.set_epoch(ck['epoch']); net.eval()
     epoch = int(ck['epoch']) + 1
     del ck
-    if list(net.detector.fusion_indices) != [4, 6, 10]:
-        raise ValueError('Expected P3/P4/P5 fusion indices 4,6,10')
+    if len(net.detector.fusion_indices) != 3:
+        raise ValueError('Expected three pyramid fusion levels')
     original_encode = net.encode
     original_predict = net.predict
     # No annotations may enter the prediction path; native evaluator still

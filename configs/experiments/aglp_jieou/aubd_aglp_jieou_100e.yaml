@@ -12,9 +12,9 @@ traincc: |
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
   python -u -m aglp_jieou.val \
     --cfg configs/experiments/aglp_jieou/aubd_aglp_jieou_100e.yaml \
-    --weights runs/aglp_jieou/yolo26m_AUBD_AGLP_Jieou_Full_100e_seed0_4k/weights/best.pt \
+    --weights runs/aglp_jieou/yolo26m_AUBD_AGLP_Jieou_Full_100e_seed0/weights/best.pt \
     --split test \
-    --device 5 \
+    --device 0 \
     --batch 4 \
     --workers 4 \
     --warmup 3 \

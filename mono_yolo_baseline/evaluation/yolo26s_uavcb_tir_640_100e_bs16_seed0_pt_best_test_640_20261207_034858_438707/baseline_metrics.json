@@ -1,0 +1,23 @@
+{
+  "weights": "/mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5/mono_yolo_baseline/runs/yolo26s_uavcb_tir_640_100e_bs16_seed0_pt/weights/best.pt",
+  "data": "/mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5/configs/datasets/UAV-CB-TIR.yaml",
+  "split": "test",
+  "imgsz": 640,
+  "batch": 4,
+  "device": "1",
+  "ultralytics": "8.4.118",
+  "P_pct": 96.47322069464207,
+  "R_pct": 83.28445747800586,
+  "AP50_pct": 89.61410346582261,
+  "AP75_pct": 64.91104512897006,
+  "AP5095_pct": 57.619301624473366,
+  "params_M": 9.465567,
+  "speed_ms_per_image": {
+    "preprocess": 0.6805509055727039,
+    "inference": 2.384382824459908,
+    "loss": 0.0021302535900534774,
+    "postprocess": 0.6253770934936762
+  },
+  "inference_only_FPS_estimate": 419.39574037424643,
+  "FLOPs_G": 20.7633408
+}

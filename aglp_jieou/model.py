@@ -16,6 +16,45 @@ from .settings import choices, validate
 from .geometry import grid, sample, source_mask, high_to_sem, local_labels, pair_gt, box_edges, visible, iou, square_context
 
 
+# AGLP_AUTO_PYRAMID_V1
+@torch.no_grad()
+def discover_aglp_pyramid(d):
+    # Probe actual backbone outputs; do not update BN or consume random numbers.
+    states = [(module, module.training) for module in d.modules()]
+    param = next(d.parameters())
+    size = 256
+    x = torch.zeros(1, 3, size, size, device=param.device, dtype=param.dtype)
+    try:
+        d.eval()
+        r = d.forward_rgb_backbone(x)
+        t = d.forward_tir_backbone(x)
+    finally:
+        for module, training in states:
+            module.training = training
+
+    def stride(i):
+        a, b = r[i], t[i]
+        if not (torch.is_tensor(a) and torch.is_tensor(b) and a.ndim == 4 and a.shape == b.shape):
+            raise ValueError(f'AGLP requires matching RGB/TIR backbone features at layer {i}')
+        h, w = a.shape[-2:]
+        if size % h or size % w or h != w:
+            raise ValueError(f'Unexpected feature shape at layer {i}: {a.shape}')
+        return size // h
+
+    ids = list(d.fusion_indices)
+    strides = [stride(i) for i in ids]
+    if strides != [8, 16, 32]:
+        raise ValueError(f'AGLP requires P3/P4/P5 (8/16/32); got {list(zip(ids, strides))}')
+    p3 = ids[0]
+    candidates = [i for i in range(p3) if torch.is_tensor(r[i]) and r[i].ndim == 4
+                  and tuple(r[i].shape[-2:]) == (size//4, size//4)]
+    if not candidates:
+        raise ValueError('AGLP requires a stride-4 P2 backbone feature')
+    p2 = candidates[-1]
+    stride(p2)
+    return p2, p3, int(r[p2].shape[1]), [int(r[i].shape[1]) for i in ids]
+
+
 class AGLP(nn.Module):
     architecture='aglp_acri_alga_v2'
     def __init__(self,cfg,pretrained=True,verbose=True):
@@ -24,27 +63,28 @@ class AGLP(nn.Module):
         self.end2end=self.detector.end2end
         self.global_rgb=deepcopy(nn.ModuleList(list(self.detector.model)[:self.detector.backbone_len]))
         self.global_tir=deepcopy(self.detector.tir_backbone)
-        # Exact branch: YOLO26m fusion indices [4,6,10], P3 channels 512.
-        if list(self.detector.fusion_indices)!=[4,6,10]: raise ValueError(f'AGLP V2 requires YOLO26m P3/P4/P5, got {self.detector.fusion_indices}')
-        self.p3=4;self.p2=2
+        self.p2,self.p3,c2,channels=discover_aglp_pyramid(self.detector)
+        c3=channels[0]
+        if verbose:print(f'[AGLP AUTO PYRAMID] P2={self.p2} C={c2}; P3/P4/P5={list(zip(self.detector.fusion_indices,channels))}')
         self.use_acri,self.use_alga,self.fusion_mode,fixed_side=choices(m)
         self.use_reliability_fusion=self.use_alga and self.fusion_mode=='reliability'
         self.strict_no_align=not self.use_alga
         self.no_alga_geometry='identity'
-        self.acri=ACRI(m['p3_channels'],m['acri']) if self.use_acri else FixedCandidates(m['p3_channels'],m['acri'],fixed_side)
-        self.alga=ALGA(m['p3_channels'],m['alga'],m['p2_channels']) if self.use_alga else IdentityGeometry()
+        self.acri=ACRI(c3,m['acri']) if self.use_acri else FixedCandidates(c3,m['acri'],fixed_side)
+        self.alga=ALGA(c3,m['alga'],c2) if self.use_alga else IdentityGeometry()
         if self.use_alga and not self.use_acri:
-            self.alga.prior_head=FixedCandidates(m['p3_channels'],m['acri'],fixed_side)
+            self.alga.prior_head=FixedCandidates(c3,m['acri'],fixed_side)
         # No global thermal features are consumed in the strict neither-module baseline.
         if not (self.use_acri or self.use_alga):self.global_tir=None
         self.fusion_gate=nn.ModuleList([nn.Sequential(nn.Linear(4,16),nn.SiLU(),nn.Linear(16,1)) for _ in range(3)] if self.use_reliability_fusion else [])
         for gate in self.fusion_gate:nn.init.zeros_(gate[-1].weight);nn.init.zeros_(gate[-1].bias)
         if self.fusion_mode=='concat':
-            c=m['p3_channels'];self.concat_reduce=nn.ModuleList([nn.Conv2d(2*c,c,1,bias=False) for _ in range(3)])
+            self.concat_reduce=nn.ModuleList([nn.Conv2d(2*c,c,1,bias=False) for c in channels])
             # Initialize as masked Add, then learn the channel mixing.
             with torch.no_grad():
-                eye=torch.eye(c)
-                for conv in self.concat_reduce:conv.weight.copy_(torch.cat((eye,eye),1)[:,:,None,None])
+                for c,conv in zip(channels,self.concat_reduce):
+                    eye=torch.eye(c,device=conv.weight.device,dtype=conv.weight.dtype)
+                    conv.weight.copy_(torch.cat((eye,eye),1)[:,:,None,None])
         self.interface_decoupled=cfg.get('decoupling',{}).get('enabled',True)
         if verbose:
             print(f'[AGLP_JIEOU] ACRI={self.use_acri} ALGA={self.use_alga} fusion={self.fusion_mode} decoupled={self.interface_decoupled}')
