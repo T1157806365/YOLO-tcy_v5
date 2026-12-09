@@ -22,7 +22,7 @@ git -c http.version=HTTP/1.1 push -u origin backup-20261112-no-teacher
 timeout 15 ssh -T git@github.com
 # 如果 SSH 认证成功，直接推送：
 git push -u git@github.com:T1157806365/YOLO-tcy_v5.git \
-  backup-2026121-aglp_v2
+  backup-20261209-aglp_jiegou_v2
 
 tmux new -s MMMUAV_convert
 tmux attach -t MMMUAV_convert
