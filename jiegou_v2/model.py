@@ -9,7 +9,7 @@ from engine.evaluator import postprocess_predictions
 from .acri import ACRI
 from .alga import ALGA
 from .ablation import AlignmentAnchorHead
-from .region_interface import RegionGeometry, SemanticField, PriorSettings
+from .region_interface import RegionGeometry, SemanticField, PriorSettings, alignment_view
 from .settings import choices, validate
 from .tir_reuse import remove_local_prefix, tail_forward
 from .geometry import grid, sample, source_mask, high_to_sem, local_labels, pair_gt, box_edges, visible, iou
@@ -54,6 +54,7 @@ def discover_aglp_pyramid(d):
     return p2, p3, int(r[p2].shape[1]), [int(r[i].shape[1]) for i in ids]
 
 
+# JIEGOU_V2_FIXED_GLOBAL_REPAIR_V1
 class AGLP(nn.Module):
     architecture='jiegou_v2'
     def __init__(self,cfg,pretrained=True,verbose=True):
@@ -63,6 +64,8 @@ class AGLP(nn.Module):
         self.p2,self.p3,c2,channels=discover_aglp_pyramid(d);c3=channels[0]
         self.use_acri,self.use_alga,self.fusion_mode,_=choices(m);self.use_reliability_fusion=self.fusion_mode=='reliability'
         self.num_rois=2 if self.use_acri else 1;self.size=m['local_input'];self.min_visible=m['min_visible'];self.reuse_cfg=m['tir_reuse']
+        self.match_scope=m['alga'].get('match_scope','local')
+        if self.match_scope not in ('local','global_fixed'):raise ValueError('ALGA match_scope must be local or global_fixed')
         self.global_rgb=self.global_tir=self.acri=None;self.removed_tir_params=0
         if self.use_acri:
             self.global_rgb=deepcopy(nn.ModuleList(list(d.model)[:self.p3+1]));self.global_tir=deepcopy(nn.ModuleList(list(d.tir_backbone)[:self.p3+1]))
@@ -91,7 +94,7 @@ class AGLP(nn.Module):
     def encode(self,batch,training):
         b=len(batch['rgb_img']);k=self.num_rois;n=b*k;d=self.detector;m=self.cfg['model'];s=self.size;ro=to=None;obs=None
         if self.use_acri:
-            _,r=d._run_layers(self.global_rgb,batch['rgb_semantic_img']);_,t=d._run_layers(self.global_tir,batch['tir_img']);stem=t[self.tir_cut];r=r[self.p3];t=t[self.p3]
+            _,r=d._run_layers(self.global_rgb,batch['rgb_semantic_img']);_,t=d._run_layers(self.global_tir,batch['tir_img']);stem=t[self.tir_cut];t2_global=t[self.p2];r=r[self.p3];t=t[self.p3]
             rm=source_mask(batch,'rgb',r);tm=source_mask(batch,'tir',t)
             with torch.autocast(device_type=r.device.type,enabled=False):
                 ro,to=self.acri(r,t,rm,tm);regions,query=self.acri.select_regions(ro,to,batch,self.epoch,training)
@@ -113,9 +116,22 @@ class AGLP(nn.Module):
             p=dict(origin=o,extent=z,anchor=a,selected_center=a,selected_index=torch.zeros(b,1,dtype=torch.long,device=o.device),selected_error=o,selected_quality=z[...,0],assisted=torch.zeros(b,1,dtype=torch.bool,device=o.device),aux={},range_loss=o.new_zeros(()))
             square_valid=source_mask(batch,'tir',tir)[:,None].float()
         # ACRI-only and Full have EXACTLY the same acquisition path above.
-        # ALGA can read only the two acquired local feature pyramids.
-        g_local=None;lp=None
-        if self.use_alga:
+        # The final ACRI crop is frozen in BOTH alignment scopes.
+        g_local=None;g_match=None;lp=None
+        global_fixed=self.use_acri and self.use_alga and self.match_scope=='global_fixed'
+        if global_fixed:
+            # Restore AGFR's original feature source and coordinate units.
+            # Only geometry is returned: no recrop, no access to raw TIR for sampling.
+            lp=alignment_view(p);gamma=self.cfg['gradient']['align_to_feature']
+            g=self.alga(grad_scale(rf[self.p3],gamma),grad_scale(t,gamma),lp,tm,grad_scale(rf[self.p2],gamma),grad_scale(t2_global,gamma),source_mask(batch,'tir',t2_global),0.)
+            g_match=g;a=g['anchor'].detach();c=(g['det_center']-so)/sz;scale=g['det_scale']/sz
+            # Convert global geometry into the existing, immutable ACRI crop.
+            # Mask anything outside the acquired valid region.
+            u=grid(s,s,rgb)[None];q=c[:,None,None]+(u-a[:,None,None])*scale[:,None,None];valid=sample(square_valid,q).clamp(0,1)
+            aligned=list(tf)
+            for j in d.fusion_indices:
+                u=grid(*rf[j].shape[-2:],rf[j])[None];q=c[:,None,None]+(u-a[:,None,None])*scale[:,None,None];aligned[j]=sample(tf[j],q).to(rf[j].dtype)
+        elif self.use_alga:
             mt=F.interpolate(square_valid,size=tf[self.p3].shape[-2:],mode='area')[:,0]>.5
             mt2=F.interpolate(square_valid,size=tf[self.p2].shape[-2:],mode='area')[:,0]>.5
             with torch.autocast(device_type=rgb.device.type,enabled=False):
@@ -126,7 +142,7 @@ class AGLP(nn.Module):
                     ar=self.alga.rgb_anchor_head.observe(grad_scale(rf[self.p3],gamma),rmask);at=self.alga.tir_anchor_head.observe(grad_scale(tf[self.p3],gamma),mt)
                     obs=(ar,at);p.update(full_prior(ar,at,RegionGeometry.from_mapping(p)));lp=p
             gamma=self.cfg['gradient']['align_to_feature'];g_local=self.alga(grad_scale(rf[self.p3],gamma),grad_scale(tf[self.p3],gamma),lp,mt,grad_scale(rf[self.p2],gamma),grad_scale(tf[self.p2],gamma),mt2,0.)
-            g=global_geometry(g_local,so,sz);a=g_local['anchor'].detach();c=g_local['det_center'];scale=g_local['det_scale']
+            g_match=g_local;g=global_geometry(g_local,so,sz);a=g_local['anchor'].detach();c=g_local['det_center'];scale=g_local['det_scale']
             u=grid(s,s,rgb)[None];q=c[:,None,None]+(u-a[:,None,None])*scale[:,None,None];valid=sample(square_valid,q).clamp(0,1)
             aligned=list(tf)
             for j in d.fusion_indices:
@@ -135,7 +151,7 @@ class AGLP(nn.Module):
             a=p['anchor'].reshape(n,2);c=so+a*sz
             g=dict(anchor=a,anchor0=a,center=c,scale=sz,det_center=c,det_scale=sz,coarse_center=c,coarse_scale=sz,p2_center=c,p2_scale=sz,quality_logit=c.new_zeros(n))
             aligned=tf;valid=square_valid
-        fused=list(rf);weights=[];quality=g['quality_logit'].detach().sigmoid();ramp=min(1.,max(0.,(self.epoch+1-5)/15))
+        fused=list(rf);weights=[];quality=g['quality_logit'].detach().sigmoid();ramp=1. if self.cfg['train'].get('repair_full_rf',False) else min(1.,max(0.,(self.epoch+1-5)/15))
         for i,j in enumerate(d.fusion_indices):
             # Plain Add for Base / ACRI-only. ALGA controls validity of its own warp.
             mask=F.interpolate(valid,size=rf[j].shape[-2:],mode='area').to(rf[j].dtype) if self.use_alga else torch.ones_like(rf[j][:,:1])
@@ -145,7 +161,7 @@ class AGLP(nn.Module):
                 residual=self.fusion_gate[i](summary).float().squeeze(-1).tanh()*.35;weight=(1-ramp)+ramp*(.1+.9*(quality+residual).clamp(0,1))
             weights.append(weight);fused[j]=rf[j]+aligned[j]*mask*weight[:,None,None,None].to(rf[j].dtype)
         raw=d.forward_head(fused)
-        return raw,dict(p=p,g=g,g_local=g_local,lp=lp,obs=obs,ro=ro,to=to,rgb=rgb,tir=tir,valid=valid,tir_origin=so,tir_extent=sz,tir_square_valid=square_valid,weights=torch.stack(weights,1),shared=rf[self.p3])
+        return raw,dict(p=p,g=g,g_local=g_local,g_match=g_match,match_scope='global_fixed' if global_fixed else 'local',lp=lp,obs=obs,ro=ro,to=to,rgb=rgb,tir=tir,valid=valid,tir_origin=so,tir_extent=sz,tir_square_valid=square_valid,weights=torch.stack(weights,1),shared=rf[self.p3])
 
     def forward(self,batch):
         raw,x=self.encode(batch,True);p=x['p'];l=self.cfg['loss'];b=len(batch['rgb_img']);k=self.num_rois;zero=x['rgb'].new_zeros((),dtype=torch.float32)
@@ -156,9 +172,14 @@ class AGLP(nn.Module):
                 proposal=r+t+l['association']*assoc+sum(l[name]*v for name,v in p['aux'].items())
             if self.use_alga:
                 sb,miss=supervision_batch(batch,p,x['tir_origin'],x['tir_extent'],self.min_visible)
-                al,diag=self.alga.supervise(x['g_local'],x['lp'],sb,self.min_visible);positive=diag['positive'].float().mean();missed=miss.float().mean()
-                # RF should learn to distrust geometry when the paired thermal target was never acquired.
-                q=x['g_local']['quality_logit'];al['geometry_quality']=al['geometry_quality']+(F.softplus(q)*miss).sum()/miss.sum().clamp_min(1)
+                missed=miss.float().mean()
+                if x['match_scope']=='global_fixed':
+                    # AGFR's original global-coordinate supervision. Do not mix local GT with global logits.
+                    al,diag=self.alga.supervise(x['g_match'],x['lp'],batch,self.min_visible)
+                else:
+                    al,diag=self.alga.supervise(x['g_local'],x['lp'],sb,self.min_visible)
+                    q=x['g_local']['quality_logit'];al['geometry_quality']=al['geometry_quality']+(F.softplus(q)*miss).sum()/miss.sum().clamp_min(1)
+                positive=diag['positive'].float().mean()
                 if not self.use_acri:
                     ar,at=x['obs'];al['fixed_prior_detection']=self.alga.rgb_anchor_head.supervise(ar,batch['rgb_semantic_bboxes'],batch['rgb_batch_idx'])+self.alga.tir_anchor_head.supervise(at,batch['tir_bboxes'],batch['tir_batch_idx'])
                 align=sum(l.get(name,1.)*v for name,v in al.items())

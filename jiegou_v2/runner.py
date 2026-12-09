@@ -16,6 +16,7 @@ from datasets.rsdt_dataset import build_rsdt_dataset
 from engine.runtime import load_config, set_seed, parse_device_ids, select_device, preprocess_batch, autocast_context, make_grad_scaler, synchronize
 from engine.evaluator import prepare_semantic_ground_truth, process_single_image, tensor_to_bgr
 from .model import AGLP
+from .recovery_weights import load_repair_weights
 from .optimizer_factory import settings as optimizer_settings, build_optimizer, check_resume_optimizer, describe_optimizer  # AGLP_OPTIMIZER_YAML_V1
 from .settings import validate, model_signature
 from .acri_refine import summarize_counts as summarize_rq
@@ -216,7 +217,8 @@ def _report_bad_grads(net,rank,e,bi,scale):
 
 
 def train_main():
-    p=argparse.ArgumentParser();p.add_argument('--cfg',required=True);p.add_argument('--device');p.add_argument('--resume');p.add_argument('--smoke',action='store_true');p.add_argument('--no-amp',action='store_true',help='FP32 diagnostic; only with --smoke');args=p.parse_args();cfg=load_cfg(args.cfg);tc=cfg['train'];
+    p=argparse.ArgumentParser();p.add_argument('--cfg',required=True);p.add_argument('--device');p.add_argument('--resume');p.add_argument('--init-weights',help='Strict model-only warm start; new optimizer and scheduler');p.add_argument('--smoke',action='store_true');p.add_argument('--no-amp',action='store_true',help='FP32 diagnostic; only with --smoke');args=p.parse_args();cfg=load_cfg(args.cfg);tc=cfg['train'];
+    if args.resume and args.init_weights:p.error('--resume and --init-weights are mutually exclusive')
     if args.no_amp:
         if not args.smoke:p.error('--no-amp is for --smoke; set train.amp in YAML for full training')
         tc['amp']=False
@@ -225,6 +227,7 @@ def train_main():
     if world==1 and len(ids)>1 and not args.smoke:
         env=dict(os.environ);env['CUDA_VISIBLE_DEVICES']=','.join(map(str,ids));argv=[sys.executable,'-m','torch.distributed.run','--standalone',f'--nproc_per_node={len(ids)}','-m','jiegou_v2.train','--cfg',args.cfg,'--device',','.join(map(str,ids))]
         if args.resume:argv+=['--resume',args.resume]
+        if args.init_weights:argv+=['--init-weights',args.init_weights]
         os.execvpe(sys.executable,argv,env)
     if world>1:
         idx=local if os.environ.get('CUDA_VISIBLE_DEVICES') else ids[local];torch.cuda.set_device(idx);device=torch.device('cuda',idx);dist.init_process_group('nccl',timeout=timedelta(hours=3))
@@ -232,7 +235,11 @@ def train_main():
     try:
         set_seed(tc['seed']+rank,tc.get('deterministic',False));bs=1 if args.smoke else tc['batch']//world;acc=1 if args.smoke else tc['accumulate']
         if not args.smoke and (tc['batch']%world or bs<1):raise ValueError('Global batch must be divisible by world size')
-        net=AGLP(cfg,pretrained=not bool(args.resume),verbose=rank==0).to(device);opt=build_optimizer(net,tc)
+        net=AGLP(cfg,pretrained=not bool(args.resume or args.init_weights),verbose=rank==0).to(device)
+        if args.init_weights:
+            load_repair_weights(net,args.init_weights,cfg)
+            if rank==0:print('[REPAIR INIT] strict model-only warm start:',args.init_weights,flush=True)
+        opt=build_optimizer(net,tc)
         if rank==0:print(describe_optimizer(opt),flush=True)
         sched=torch.optim.lr_scheduler.LambdaLR(opt,lambda e:tc['lrf']+(1-tc['lrf'])*(1+math.cos(math.pi*min(e,tc['epochs'])/tc['epochs']))/2)
         scaler=torch.amp.GradScaler('cuda',enabled=bool(tc['amp'] and device.type=='cuda'),init_scale=tc.get('amp_init_scale',32.));run=Path(cfg['output']['project'])/cfg['output']['name'];start=0;best=-1.;best_align=-1.

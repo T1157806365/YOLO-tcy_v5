@@ -4,15 +4,15 @@ traincc: |
   mkdir -p logs pid
   nohup python -u -m jiegou_v2.train \
     --cfg configs/experiments/jiegou_v2/02_ACRI.yaml \
-    > logs/yolo26s_UAVCB_jiegou_v2_02_ACRI_100e_seed0.log 2>&1 &
-  echo $! > pid/yolo26s_UAVCB_jiegou_v2_02_ACRI_100e_seed0.pid
-  tail -f logs/yolo26s_UAVCB_jiegou_v2_02_ACRI_100e_seed0.log
+    > logs/yolo26s_UAVCB_jiegou_v2_02_ACRI_100e_seed0_repair.log 2>&1 &
+  echo $! > pid/yolo26s_UAVCB_jiegou_v2_02_ACRI_100e_seed0_repair.pid
+  tail -f logs/yolo26s_UAVCB_jiegou_v2_02_ACRI_100e_seed0_repair.log
 
   conda activate tcy
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
   python -u -m jiegou_v2.val \
     --cfg configs/experiments/jiegou_v2/02_ACRI.yaml \
-    --weights runs/jiegou_v2/yolo26s_UAVCB_jiegou_v2_02_ACRI_100e_seed0/weights/best.pt \
+    --weights runs/jiegou_v2/yolo26s_UAVCB_jiegou_v2_02_ACRI_100e_seed0_repair/weights/best.pt \
     --split test --device 3 --batch 4 --workers 4 --warmup 3 --plots
 model:
   variant: jiegou_v2
@@ -73,6 +73,7 @@ model:
     moment_floor_cells: 0.5
     moment_max_ratio: 2.0
     moment_blend: 0.75
+    match_scope: local
   tir_square_context: true
   tir_duplicate_iou: 0.85
   tir_context_fraction: 0.2
@@ -170,7 +171,7 @@ eval:
   cross_roi_mode: native
 output:
   project: runs/jiegou_v2
-  name: yolo26s_UAVCB_jiegou_v2_02_ACRI_100e_seed0
+  name: yolo26s_UAVCB_jiegou_v2_02_ACRI_100e_seed0_repair
 gradient:
   align_to_feature: 0.1
   det_to_geometry: 0.0

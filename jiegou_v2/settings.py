@@ -18,6 +18,7 @@ def validate(cfg):
     if m['variant']!='jiegou_v2' or m['nc']!=1:raise ValueError('Expected jiegou_v2 single-class configuration')
     if m['acri']['topk']!=2 or m['local_input']%32:raise ValueError('Fixed Top-2 and 32-divisible local input required')
     if m['alga']['estimator']!='dmls_gtga_no_cdgr' or m['alga']['use_fft'] is not True or cfg['gradient']['det_to_geometry']!=0:raise ValueError('Expected original DMLS-GTGA with detached geometry')
+    if m['alga'].get('match_scope','local') not in ('local','global_fixed'):raise ValueError('Invalid ALGA match_scope')
     reuse=m['tir_reuse']
     if reuse['level'] not in ('p1','p2') or reuse['early_crop'] is not True or not 1<=reuse['prior_expand']<=2:raise ValueError('ACRI owns acquisition; level=p1/p2, early_crop=true, 1<=prior_expand<=2')
     if any(float(cfg['loss'].get(k,0))!=0 for k in ('mono_rgb','mono_tir')):raise ValueError('Mono Loss is not used')
