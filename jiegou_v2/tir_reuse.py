@@ -1,4 +1,4 @@
-"""ACRI thermal acquisition and shared shallow backbone reuse (fixed Top-2).
+"""ACRI thermal raw-image acquisition or optional shallow reuse (fixed Top-2).
 Geometry coordinates are normalized pixel edges of the original TIR letterbox.
 No GT, no learned extra parameters, no DUARS. ALGA operates only on the final ACRI crop.
 """
@@ -50,10 +50,15 @@ def crop_packed(feat,origin,extent,out_side):
 
 
 def acquire(feature,p,batch,m,opts,out_side):
-    """Called in ACRI before ALGA. Associated TIR prior -> actual feature crop."""
+    """Called in ACRI before ALGA. Associated TIR prior -> actual image or feature crop."""
+    a=m['acri']
     o,z=square(p['tir_center'],p['prior'],p['anchor'],batch,p,m)
+    if not a.get('use_adaptive_scale',True):
+        # Keep the predicted square center; replace only its side length.
+        h,w=batch['tir_img'].shape[-2:];dims=p['tir_center'].new_tensor([w,h]);side=min(float(a.get('fixed_tir_crop',224)),h,w)
+        mid=o+z/2;z=(dims.new_full((1,1,1),side)/dims).expand_as(p['tir_center']);o=mid-z/2
     # Conservative padding, without moving the predicted window center.
-    mid=o+z/2;z=z*opts['prior_expand'];o=mid-z/2
+    mid=o+z/2;z=z*(opts['prior_expand'] if a.get('use_adaptive_scale',True) else 1.);o=mid-z/2
     feat_mask=source_mask(batch,'tir',feature)[:,None].to(feature.dtype)
     source=feature*feat_mask
     patch=crop_packed(source,o,z,out_side)

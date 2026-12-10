@@ -48,7 +48,9 @@ class PriorSettings:
     @classmethod
     def from_legacy(cls, cfg):
         # Read the original four values; do not introduce new hyperparameters.
-        return cls(**{key:cfg[key] for key in cls.__dataclass_fields__})
+        values={key:cfg[key] for key in cls.__dataclass_fields__}
+        if not cfg.get('use_uncertainty',True):values['uncertainty_margin']=0.
+        return cls(**values)
 
 PRIOR_KEYS = ('prior','tir_prob','tir_center','tir_sigma','tir_search_extent','tir_target_wh','hyp_center','hyp_extent','hyp_scale','hyp_prob')
 ALIGN_KEYS = ('origin','extent','anchor') + PRIOR_KEYS

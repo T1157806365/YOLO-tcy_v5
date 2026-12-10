@@ -4,16 +4,16 @@ traincc: |
   mkdir -p logs pid
   nohup python -u -m jiegou_v2.train \
     --cfg configs/experiments/jiegou_v2/04_GRAF.yaml \
-    > logs/yolo26s_UAVCB_jiegou_v2_04_GRAF_100e_seed0_repair.log 2>&1 &
-  echo $! > pid/yolo26s_UAVCB_jiegou_v2_04_GRAF_100e_seed0_repair.pid
-  tail -f logs/yolo26s_UAVCB_jiegou_v2_04_GRAF_100e_seed0_repair.log
+    > logs/yolo26s_UAVCB_jiegou_v2_04_GRAF_100e_seed0_local.log 2>&1 &
+  echo $! > pid/yolo26s_UAVCB_jiegou_v2_04_GRAF_100e_seed0_local.pid
+  tail -f logs/yolo26s_UAVCB_jiegou_v2_04_GRAF_100e_seed0_local.log
 
   conda activate tcy
   cd /mnt/sda/taochangyong/Projects/Model/YOLO-tcy_v5
   python -u -m jiegou_v2.val \
     --cfg configs/experiments/jiegou_v2/04_GRAF.yaml \
-    --weights runs/jiegou_v2/yolo26s_UAVCB_jiegou_v2_04_GRAF_100e_seed0_repair/weights/best.pt \
-    --split test --device 3 --batch 4 --workers 4 --warmup 3 --plots
+    --weights runs/jiegou_v2/yolo26s_UAVCB_jiegou_v2_04_GRAF_100e_seed0_local/weights/best.pt \
+    --split test --device 4 --batch 4 --workers 4 --warmup 3 --plots
 model:
   variant: jiegou_v2
   name: yolo26s
@@ -44,6 +44,13 @@ model:
     center_sep_px: 48.0
     center_sep_fraction: 0.12
     center_diversity_weight: 0.15
+    use_cross_modal_interaction: true
+    use_adaptive_scale: true
+    use_uncertainty: true
+    use_complementary_selection: true
+    use_gt_assist: true
+    fixed_rgb_crop: 640
+    fixed_tir_crop: 224
   alga:
     channels: 32
     kernel_radius: 7
@@ -83,9 +90,9 @@ model:
     use_alga: true
   fusion: reliability
   tir_reuse:
-    level: p1
+    level: raw
     early_crop: true
-    prior_expand: 1.25
+    prior_expand: 1.0
     paired_gt_assist: true
 data:
   rgb: configs/datasets/UAV-CB-RGB.yaml
@@ -171,7 +178,7 @@ eval:
   cross_roi_mode: native
 output:
   project: runs/jiegou_v2
-  name: yolo26s_UAVCB_jiegou_v2_04_GRAF_100e_seed0_repair
+  name: yolo26s_UAVCB_jiegou_v2_04_GRAF_100e_seed0_local
 gradient:
   align_to_feature: 0.1
   det_to_geometry: 0.0

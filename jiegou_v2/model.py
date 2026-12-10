@@ -69,16 +69,18 @@ class AGLP(nn.Module):
         self.global_rgb=self.global_tir=self.acri=None;self.removed_tir_params=0
         if self.use_acri:
             self.global_rgb=deepcopy(nn.ModuleList(list(d.model)[:self.p3+1]));self.global_tir=deepcopy(nn.ModuleList(list(d.tir_backbone)[:self.p3+1]))
-            self.acri=ACRI(c3,m['acri']);self.tir_cut=0 if self.reuse_cfg['level']=='p1' else self.p2;self.tir_stride=2 if self.reuse_cfg['level']=='p1' else 4
-            # The discarded TIR prefix may have nontrivial dependencies; validate before removal.
-            states=[(mod,mod.training) for mod in self.global_tir.modules()]
-            with torch.no_grad():
-                try:
-                    self.global_tir.eval();x0=next(self.global_tir.parameters()).new_zeros(1,3,64,64);_,tmp=d._run_layers(self.global_tir,x0)
-                    if tuple(tmp[self.tir_cut].shape[-2:])!=(64//self.tir_stride,)*2:raise ValueError('Unexpected shared stem stride')
-                finally:
-                    for mod,state in states:mod.training=state
-            self.removed_tir_params=remove_local_prefix(d,self.tir_cut)
+            self.acri=ACRI(c3,m['acri']);self.tir_raw=self.reuse_cfg['level']=='raw'
+            self.tir_cut=-1 if self.tir_raw else (0 if self.reuse_cfg['level']=='p1' else self.p2);self.tir_stride=1 if self.tir_raw else (2 if self.reuse_cfg['level']=='p1' else 4)
+            if not self.tir_raw:
+                # The discarded TIR prefix may have nontrivial dependencies; validate before removal.
+                states=[(mod,mod.training) for mod in self.global_tir.modules()]
+                with torch.no_grad():
+                    try:
+                        self.global_tir.eval();x0=next(self.global_tir.parameters()).new_zeros(1,3,64,64);_,tmp=d._run_layers(self.global_tir,x0)
+                        if tuple(tmp[self.tir_cut].shape[-2:])!=(64//self.tir_stride,)*2:raise ValueError('Unexpected shared stem stride')
+                    finally:
+                        for mod,state in states:mod.training=state
+                self.removed_tir_params=remove_local_prefix(d,self.tir_cut)
         self.alga=ALGA(c3,m['alga'],c2) if self.use_alga else None
         # Alignment-only controls: heads observe existing full-frame features, NOT ROI proposal heads.
         if self.use_alga and not self.use_acri:
@@ -87,14 +89,16 @@ class AGLP(nn.Module):
         for gate in self.fusion_gate:nn.init.zeros_(gate[-1].weight);nn.init.zeros_(gate[-1].bias)
         for key in ('box','cls','dfl'):setattr(d.args,key,float(cfg['loss'][key]))
         d.args.epochs=int(cfg['train']['epochs'])
-        if verbose:print(f'[JIEGOU_V2] ACRI={self.use_acri} ALGA={self.use_alga} RF={self.use_reliability_fusion} ROIs={self.num_rois if self.use_acri else 0} P2={self.p2} P3={self.p3} removed TIR params={self.removed_tir_params}; acquisition fixed before ALGA',flush=True)
+        if verbose:print(f"[JIEGOU_V2] ACRI={self.use_acri} ALGA={self.use_alga} RF={self.use_reliability_fusion} ROIs={self.num_rois if self.use_acri else 0} P2={self.p2} P3={self.p3} TIR acquisition={self.reuse_cfg['level'] if self.use_acri else 'full_frame'}; removed TIR params={self.removed_tir_params}; acquisition fixed before ALGA",flush=True)
+
+        if verbose and self.use_acri:print('[ACRI SWITCHES]', {key:m['acri'].get(key,True) for key in ('use_cross_modal_interaction','use_adaptive_scale','use_uncertainty','use_complementary_selection','use_gt_assist')},flush=True)
 
     def set_epoch(self,e):self.epoch=e
 
     def encode(self,batch,training):
         b=len(batch['rgb_img']);k=self.num_rois;n=b*k;d=self.detector;m=self.cfg['model'];s=self.size;ro=to=None;obs=None
         if self.use_acri:
-            _,r=d._run_layers(self.global_rgb,batch['rgb_semantic_img']);_,t=d._run_layers(self.global_tir,batch['tir_img']);stem=t[self.tir_cut];t2_global=t[self.p2];r=r[self.p3];t=t[self.p3]
+            _,r=d._run_layers(self.global_rgb,batch['rgb_semantic_img']);_,t=d._run_layers(self.global_tir,batch['tir_img']);stem=batch['tir_img'] if self.tir_raw else t[self.tir_cut];t2_global=t[self.p2];r=r[self.p3];t=t[self.p3]
             rm=source_mask(batch,'rgb',r);tm=source_mask(batch,'tir',t)
             with torch.autocast(device_type=r.device.type,enabled=False):
                 ro,to=self.acri(r,t,rm,tm);regions,query=self.acri.select_regions(ro,to,batch,self.epoch,training)
@@ -102,13 +106,13 @@ class AGLP(nn.Module):
                 prior=self.acri.prepare_tir_prior(RegionGeometry.from_mapping(regions),query,field,PriorSettings.from_legacy(m['acri']))
                 p={**regions,**prior}
                 p['tir_assisted']=torch.zeros_like(p['assisted'])
-                if training and m['tir_reuse'].get('paired_gt_assist',True):
+                if training and m['acri'].get('use_gt_assist',True) and m['tir_reuse'].get('paired_gt_assist',True):
                     p,p['tir_assisted']=paired_assist(p,query,field,batch)
                 # ACRI owns final acquisition. No geometry produced by ALGA enters this call.
             acq=self.acri.acquire_pair(stem,p,batch,m,self.reuse_cfg,s,self.tir_stride)
             so=acq['origin'].reshape(n,2);sz=acq['extent'].reshape(n,2)
             rgb=acq['rgb'];tir=acq['tir'];square_valid=acq['mask']
-            rf=d.forward_rgb_backbone(rgb);tf=tail_forward(d.tir_backbone,self.tir_cut,acq['patch'])
+            rf=d.forward_rgb_backbone(rgb);tf=d.forward_tir_backbone(tir) if self.tir_raw else tail_forward(d.tir_backbone,self.tir_cut,acq['patch'])
         else:
             # Pure detector path: no global encoder, no learned ROI, no crop/resample.
             rgb=batch['rgb_semantic_img'];tir=batch['tir_img'];rf=d.forward_rgb_backbone(rgb);tf=d.forward_tir_backbone(tir)

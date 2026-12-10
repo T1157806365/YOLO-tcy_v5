@@ -114,7 +114,7 @@ class Capture:
         for j in sorted(set([n.p2,*d.fusion_indices])):
             hook(f'r{j}',d.model[j]);hook(f't{j}',d.tir_backbone[j])
         if n.use_acri:
-            for j in sorted(set([n.tir_cut,n.p2,n.p3])):hook(f'gt{j}',n.global_tir[j])
+            for j in sorted(set([0 if n.tir_raw else n.tir_cut,n.p2,n.p3])):hook(f'gt{j}',n.global_tir[j])
             hook('gr',n.global_rgb[n.p3])
             original=n.acri.acquire_pair
             def acquire(*a,**kw):
@@ -151,7 +151,17 @@ def visualize(net,batch,preds,x,cache,i,folder,side=320,conf=.25,raw_maps=False)
     rfull=draw_gt(hr.copy(),rg);tfull=draw_gt(tir.copy(),tg);result=draw_pred(draw_gt(sem.copy(),sg),preds[i],conf)
     save_img(folder/'00_rgb_input.png',hr);save_img(folder/'00_rgb_semantic.png',sem);save_img(folder/'00_tir_input.png',tir);save_img(folder/'09_final_detection.png',result)
     ro=x['ro'];to=x['to'];g=x['g_local'];base_o=base_z=None
-    info={'rgb_path':str(batch.get('rgb_path',['unknown']*len(batch['rgb_img']))[i]),'tir_path':str(batch.get('tir_path',['unknown']*len(batch['rgb_img']))[i]),'epoch_zero_based':net.epoch,'prior_expand':m['tir_reuse']['prior_expand'],'rgb_input_hw':[hh,wh],'tir_input_hw':[ht,wt],'coordinate_system':'normalized pixel edges of model letterboxed input; xyxy_px is on that input, not original file','gt_visualization_only':True,'display_conf':conf,'rois':[],'predictions':[{'xyxy_semantic_px':bb.tolist(),'confidence':float(sc)} for bb,sc in zip(arr(preds[i]['bboxes']),arr(preds[i]['conf'])) if sc>=conf]}
+    global_match=x.get('match_scope')=='global_fixed' and net.use_alga
+    match=x.get('g_match')
+
+    if global_match:
+        g=dict(match)
+        for key in ('coarse_center','p2_center','center','det_center'):
+            g[key]=(match[key]-x['tir_origin'])/x['tir_extent']
+        for key in ('coarse_scale','p2_scale','scale','det_scale'):
+            g[key]=match[key]/x['tir_extent']
+
+    info={'rgb_path':str(batch.get('rgb_path',['unknown']*len(batch['rgb_img']))[i]),'tir_path':str(batch.get('tir_path',['unknown']*len(batch['rgb_img']))[i]),'epoch_zero_based':net.epoch,'tir_acquisition':m['tir_reuse']['level'] if net.use_acri else 'full_frame','match_scope':x.get('match_scope'),'prior_expand':m['tir_reuse']['prior_expand'],'rgb_input_hw':[hh,wh],'tir_input_hw':[ht,wt],'coordinate_system':'normalized pixel edges of model letterboxed input; xyxy_px is on that input, not original file','gt_visualization_only':True,'display_conf':conf,'rois':[],'predictions':[{'xyxy_semantic_px':bb.tolist(),'confidence':float(sc)} for bb,sc in zip(arr(preds[i]['bboxes']),arr(preds[i]['conf'])) if sc>=conf]}
     maps={};overview=[]
     if net.use_acri:
         base_o,base_z=square(p['tir_center'],p['prior'],p['anchor'],batch,p,m)
@@ -161,7 +171,7 @@ def visualize(net,batch,preds,x,cache,i,folder,side=320,conf=.25,raw_maps=False)
             for key,score in [('initial',obs['initial'][i].sigmoid()),('target',obs['logit'][i].sigmoid()),('quality',obs['quality'][i].sigmoid()),('rank',obs['logit'][i].sigmoid()*obs['quality'][i].sigmoid())]:
                 a=score.reshape(hw)*valid;items.append((f'{name} {key} (relative heat)',overlay(im,a)));maps[f'{name}_{key}']=arr(a)
         panel(folder/'01_acri_responses.png',items,side,4)
-        panel(folder/'02_global_features.png', [('RGB global P3 |mean abs|',heat(activation(cache['gr'][i]))),('TIR shared stem |mean abs|',heat(activation(cache[f'gt{net.tir_cut}'][i]))),('TIR global P2 |mean abs|',heat(activation(cache[f'gt{net.p2}'][i]))),('TIR global P3 |mean abs|',heat(activation(cache[f'gt{net.p3}'][i])))],side,4)
+        panel(folder/'02_global_features.png', [('RGB global P3 |mean abs|',heat(activation(cache['gr'][i]))),('TIR global P1 |mean abs|' if net.tir_raw else 'TIR shared stem |mean abs|',heat(activation(cache[f'gt{0 if net.tir_raw else net.tir_cut}'][i]))),('TIR global P2 |mean abs|',heat(activation(cache[f'gt{net.p2}'][i]))),('TIR global P3 |mean abs|',heat(activation(cache[f'gt{net.p3}'][i])))],side,4)
     for j in range(k):
         n=i*k+j;color=COLORS[j%len(COLORS)];o=p['origin'][i,j];z=p['extent'][i,j];so=x['tir_origin'][n];sz=x['tir_extent'][n];rb=rect(o,z);tb=rect(so,sz);rl=local_gt(rg,o,z);tl=local_gt(tg,so,sz)
         draw_box(rfull,rb,color,f'R{j+1} {float(z[0])*wh:.0f}px');draw_box(tfull,tb,color,f'T{j+1} {float(sz[0])*wt:.0f}px')
@@ -175,10 +185,10 @@ def visualize(net,batch,preds,x,cache,i,folder,side=320,conf=.25,raw_maps=False)
             for h,(cen,ext,hp) in enumerate(zip(p['hyp_center'][i,j],p['hyp_extent'][i,j],p['hyp_prob'][i,j])):
                 point(hm,cen,COLORS[h%len(COLORS)],f'H{h+1} {float(hp):.2f}')
             rcan=draw_gt(hr.copy(),rg);point(rcan,p['selected_center'][i,j],WHITE,'candidate');draw_box(rcan,rb,color,'RGB crop')
-            association=[('RGB selected candidate',rcan),('TIR association heat + hypotheses',hm),('TIR prior / square / final',view),('TIR shared feature crop',heat(activation(cache['patch'][n])))]
+            association=[('RGB selected candidate',rcan),('TIR association heat + hypotheses',hm),('TIR prior / square / final',view),('TIR actual raw-image crop',image(cache['patch'][n])) if net.tir_raw else ('TIR shared feature crop',heat(activation(cache['patch'][n])))]
             rr.update(tir_prior_center_px=(arr(pc)*[wt,ht]).tolist(),tir_affine_prior_xyxy_px=(foot*[wt,ht,wt,ht]).tolist(),tir_square_before_expand_xyxy_px=(before*[wt,ht,wt,ht]).tolist(),tir_square_before_expand_wh_px=(arr(base_z[i,j])*[wt,ht]).tolist(),tir_search_extent_px=(arr(pe)*[wt,ht]).tolist(),rgb_candidate_score=float(p['score'][i,j]),rgb_candidate_index=int(p['selected_index'][i,j]),tir_hypotheses=[{'center_px':(arr(cen)*[wt,ht]).tolist(),'prob':float(hp)} for cen,hp in zip(p['hyp_center'][i,j],p['hyp_prob'][i,j])]);maps[f'roi{j+1}_association']=arr(prob)
         prefix=f'roi{j+1:02d}'
-        panel(folder/f'03_{prefix}_acquisition.png',association+[('RGB acquired image + GT',rview),('TIR acquired image (preview) + GT',tview),('TIR acquired validity mask',cv2.cvtColor((arr(x['tir_square_valid'][n,0]).clip(0,1)*255).astype(np.uint8),cv2.COLOR_GRAY2BGR))],side,4)
+        panel(folder/f'03_{prefix}_acquisition.png',association+[('RGB acquired image + GT',rview),('TIR actual image crop + GT' if net.use_acri and net.tir_raw else 'TIR acquired image (preview) + GT',tview),('TIR acquired validity mask',cv2.cvtColor((arr(x['tir_square_valid'][n,0]).clip(0,1)*255).astype(np.uint8),cv2.COLOR_GRAY2BGR))],side,4)
         save_img(folder/f'{prefix}_rgb_crop.png',rloc);save_img(folder/f'{prefix}_tir_crop.png',tloc)
         # Feature warps reconstructed with the exact geometry and sampling equation in model.encode.
         # Pixel warp is ONLY an illustrative rendering; the detector warps features, not this image.
@@ -192,8 +202,10 @@ def visualize(net,batch,preds,x,cache,i,folder,side=320,conf=.25,raw_maps=False)
                 stages.append((name+' mapped GT',canvas));rr[name]={'center_local':to_list(cc),'scale_local':to_list(ss),'sampling_xyxy_tir_px':((np.tile(arr(so),2)+locrect*np.tile(arr(sz),2))*[wt,ht,wt,ht]).tolist(),'gt_iou_if_single_pair':pair_iou(rl[0],gg[0]) if len(rl)==len(gg)==1 else None}
             logits=g['logits'][n,0];valid=g['valid'][n,0].bool();aheat=g['anchor_heat'][n,0].sigmoid();fl=g['fine_logits'][n].flatten();fside=int(math.isqrt(fl.numel()));fm=fl.reshape(fside,fside) if fside*fside==fl.numel() else fl[None];fv=g['fine_valid'][n].reshape(fm.shape);fprob=fl.masked_fill(~fv.flatten(),-1e4).softmax(0).reshape(fm.shape)*fv
             cprob=logits.flatten().masked_fill(~valid.flatten(),-1e4).softmax(0).reshape(logits.shape)*valid
-            cm=overlay(tloc,cprob);point(cm,g['coarse_center'][n],WHITE,'P3');point(cm,g['p2_center'][n],GT,'P2')
-            panel(folder/f'04_{prefix}_alignment_search.png',[('RGB anchor response',overlay(rloc,aheat)),('P3 match probability + centers',cm),('P2 local search probability',heat(fprob)),('RGB moment response',overlay(rloc,g['moment_rgb'][n,0].sigmoid())),('TIR moment response',overlay(tloc,g['moment_tir'][n,0].sigmoid()))],side,3)
+            search_im=tir if global_match else tloc
+            search_g=match if global_match else g
+            cm=overlay(search_im,cprob);point(cm,search_g['coarse_center'][n],WHITE,'P3');point(cm,search_g['p2_center'][n],GT,'P2')
+            panel(folder/f'04_{prefix}_alignment_search.png',[('RGB anchor response',overlay(rloc,aheat)),('P3 global TIR match + centers' if global_match else 'P3 local TIR match + centers',cm),('P2 local search probability',heat(fprob)),('RGB moment response',overlay(rloc,g['moment_rgb'][n,0].sigmoid())),('TIR global moment response' if global_match else 'TIR local moment response',overlay(search_im,g['moment_tir'][n,0].sigmoid()))],side,3)
             panel(folder/f'05_{prefix}_geometry.png',stages+[('Native RGB GT',rview),('Native TIR GT',tview),('TIR pixel warp (illustration)',warped_view),('Actual warp valid mask',cv2.cvtColor((arr(x['valid'][n,0]).clip(0,1)*255).astype(np.uint8),cv2.COLOR_GRAY2BGR))],side,4)
             rr['geometry_quality']=float(g['quality_logit'][n].sigmoid());maps[f'{prefix}_p3_probability']=arr(cprob);maps[f'{prefix}_p2_probability']=arr(fprob)
         else:
@@ -236,7 +248,7 @@ def write_roi_csv(out, records):
 
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--cfg',default='configs/experiments/jiegou_v2/06_Full.yaml');ap.add_argument('--weights',required=True);ap.add_argument('--split',choices=['val','test'],default='val');ap.add_argument('--device',default='0');ap.add_argument('--workers',type=int,default=2);ap.add_argument('--num','--preview-num',dest='num',type=int,default=12,help='Number of images (0 = all)');ap.add_argument('--start',type=int,default=0);ap.add_argument('--indices',type=int,nargs='+',help='Explicit zero-based dataset indices');ap.add_argument('--random',action='store_true');ap.add_argument('--seed',type=int,default=0);ap.add_argument('--side',type=int,default=320,help='Montage tile size, not model input');ap.add_argument('--conf','--preview-conf',dest='conf',type=float,default=.25,help='Drawing threshold ONLY; model NMS settings unchanged');ap.add_argument('--prior-expand',type=float,help='Optional in-memory sensitivity override, no YAML/checkpoint change');ap.add_argument('--out','--save-dir',dest='out',default=None);ap.add_argument('--raw-maps',action='store_true');ap.add_argument('--fp32','--no-amp',dest='fp32',action='store_true');ap.add_argument('--plots',action='store_true',help='Compatibility flag: plots are always generated');args=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--cfg',default='configs/experiments/jiegou_v2/06_Full.yaml');ap.add_argument('--weights',required=True);ap.add_argument('--split',choices=['val','test'],default='val');ap.add_argument('--device',default='0');ap.add_argument('--workers',type=int,default=2);ap.add_argument('--num','--preview-num',dest='num',type=int,default=12,help='Number of images (0 = all)');ap.add_argument('--start',type=int,default=0);ap.add_argument('--indices',type=int,nargs='+',help='Explicit zero-based dataset indices');ap.add_argument('--random',action='store_true');ap.add_argument('--seed',type=int,default=0);ap.add_argument('--side',type=int,default=320,help='Montage tile size, not model input');ap.add_argument('--conf','--preview-conf',dest='conf',type=float,default=.25,help='Drawing threshold ONLY; model NMS settings unchanged');ap.add_argument('--prior-expand',type=float,help='Optional in-memory sensitivity override, no YAML/checkpoint change');ap.add_argument('--out','--save-dir',dest='out',default=None);ap.add_argument('--raw-maps',action='store_true');ap.add_argument('--fp32','--no-amp',dest='fp32',action='store_true');ap.add_argument('--plots',action='store_true',help='Compatibility flag: plots are always generated');ap.add_argument('--images', nargs='+', help='RGB image filenames or paths');args=ap.parse_args()
     from jiegou_v2.runner import load_cfg,make_loader
     from jiegou_v2.model import AGLP
     from jiegou_v2.settings import model_signature,validate
@@ -257,7 +269,39 @@ def main():
     del ck
     loader,_=make_loader(cfg,args.split,1,args.workers);ds=loader.dataset;collate=loader.collate_fn;del loader
     ids=list(range(len(ds)))
-    if args.indices is not None:ids=args.indices
+    if args.images:
+        requested = args.images
+        matched = {name: [] for name in requested}
+
+        for i in range(len(ds)):
+            sample = ds[i]
+            path = Path(str(sample['rgb_path']))
+
+            for name in requested:
+                q = Path(name)
+                if q.is_absolute():
+                    ok = path.resolve() == q.resolve()
+                elif q.suffix:
+                    ok = path.name == q.name
+                else:
+                    ok = path.stem == q.name
+
+                if ok:
+                    matched[name].append(i)
+
+        ids = []
+        for name in requested:
+            hits = matched[name]
+            if not hits:
+                raise ValueError(f'Image not found: {name}')
+            if len(hits) > 1:
+                raise ValueError(f'Ambiguous image: {name}, indices={hits}')
+            ids.append(hits[0])
+            print(f'[SELECTED] {name} -> index {hits[0]}')
+
+        ids = list(dict.fromkeys(ids))
+
+    elif args.indices is not None:ids=args.indices
     else:
         if args.random:random.Random(args.seed).shuffle(ids)
         ids=ids[args.start:args.start+args.num if args.num else None]

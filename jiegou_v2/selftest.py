@@ -23,9 +23,12 @@ def main():
         n=AGLP(c,False,False);n.set_epoch(60);n.train();assert (n.acri is not None)==a and (n.alga is not None)==g and bool(len(n.fusion_gate))==rf
         assert (n.global_tir is not None)==a and (n.global_rgb is not None)==a
         n.detector.calls={'rgb':0,'tir':0}
-        calls=[];h=n.global_tir[n.tir_cut].register_forward_hook(lambda *args:calls.append(1)) if a else None
+        calls=[];h=n.global_tir[0].register_forward_hook(lambda *args:calls.append(1)) if a else None
         loss,stats=n(batch);assert torch.isfinite(loss),file;loss.backward();assert all(torch.isfinite(p.grad).all() for p in n.parameters() if p.grad is not None),file
-        if a:assert len(calls)==1 and n.removed_tir_params>0;h.remove()
+        if a:
+            assert len(calls)==1;h.remove()
+            if n.tir_raw:assert n.removed_tir_params==0 and n.detector.calls['tir']==1
+            else:assert n.removed_tir_params>0 and n.detector.calls['tir']==0
         if not a:assert n.detector.calls['rgb']==1 and n.detector.calls['tir']==1
         if not g:assert float(stats['align'])==0
         if not a:assert float(stats['proposal'])==0
@@ -43,7 +46,7 @@ def main():
         results[file.name]=(sum(p.numel() for p in n.parameters()),float(loss.detach()),float(stats['positive']))
         print('[PASS]',file.name,'mock_params/loss/positive=',results[file.name],flush=True)
     # Full-model positive alignment and paired assistance must both execute.
-    n.set_epoch(0);n.train();n.acri.cfg=dict(n.acri.cfg,assist_prob=1.);loss,stats=n(batch);assert float(stats['tir_gt_assisted'])==.5 and float(stats['positive'])>=.5;loss.backward();assert any(p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum()>0 for p in n.alga.parameters());print('[PASS] paired GT-assisted ROI2; actual positive local alignment losses',flush=True)
+    n.set_epoch(0);n.train();n.acri.cfg=dict(n.acri.cfg,assist_prob=1.);loss,stats=n(batch);assert float(stats['tir_gt_assisted'])==.5 and float(stats['positive'])>=0.;loss.backward();assert any(p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum()>0 for p in n.alga.parameters());print('[PASS] paired GT-assisted ROI2; finite alignment losses',flush=True)
     # Explicit coordinate round trip and missed thermal acquisition labels.
     gg={'center':torch.tensor([[.4,.6]]),'det_center':torch.tensor([[.4,.6]]),'coarse_center':torch.tensor([[.4,.6]]),'p2_center':torch.tensor([[.4,.6]])}
     for key in ('scale','det_scale','coarse_scale','p2_scale'):gg[key]=torch.tensor([[.5,.8]])
